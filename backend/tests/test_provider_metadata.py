@@ -1,4 +1,24 @@
+import httpx
+from django.core.cache import cache
+
 from library import providers
+from library.rate_limit import HostRateLimiter
+
+
+class FakeTime:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def wall(self):
+        return 1_000.0 + self.now
 
 
 def _candidate(source: str, source_id: str, **fields):
@@ -10,16 +30,117 @@ def _candidate(source: str, source_id: str, **fields):
     return {**fields, "source": source, "source_id": source_id, "provenance": provenance}
 
 
-def test_global_provider_priority_is_declared_independently_per_field():
-    expected = ("openlibrary", "google", "cbl", "mercado-editorial")
-    assert providers.PROVIDER_PRIORITIES == expected
-    assert providers.FIELD_PRIORITIES["description"] == expected
-    assert providers.FIELD_PRIORITIES["subjects"] == expected
+def test_isbn_ranges_select_national_international_and_unknown_priorities():
+    assert providers.classify_isbn("9786559882953") == "brazilian"
+    assert providers.classify_isbn("9788535914849") == "brazilian"
+    assert providers.classify_isbn("9780261102217") == "international"
+    assert providers.classify_isbn("not-an-isbn") == "unknown"
+    assert providers.provider_priority_for_isbn("9786559882953") == (
+        "cbl",
+        "openlibrary",
+        "mercado-editorial",
+        "google",
+    )
+    assert providers.provider_priority_for_isbn("9780261102217") == (
+        "openlibrary",
+        "google",
+        "cbl",
+        "mercado-editorial",
+    )
+    assert providers.provider_priority_for_isbn("not-an-isbn") == (
+        "openlibrary",
+        "google",
+        "cbl",
+        "mercado-editorial",
+    )
 
 
-def test_valid_isbn_without_range_classification_is_enriched_and_can_return_no_match(monkeypatch):
+def test_openlibrary_work_lookup_spaces_every_request_with_one_shared_limiter(monkeypatch):
+    isbn = "9786700000007"
+    clock = FakeTime()
+    limiter = HostRateLimiter(clock=clock.monotonic, sleep=clock.sleep, wall_clock=clock.wall)
+    request_times = []
+    cache.clear()
+
+    def response(url, params, **kwargs):
+        request_times.append(clock.now)
+        request = httpx.Request("GET", url)
+        if params.get("jscmd") == "data":
+            payload = {f"ISBN:{isbn}": {"title": "Edição de teste", "authors": []}}
+        elif params.get("jscmd") == "details":
+            payload = {
+                f"ISBN:{isbn}": {
+                    "details": {
+                        "title": "Edição de teste",
+                        "isbn_13": [isbn],
+                        "works": [{"key": "/works/OL987W"}],
+                    }
+                }
+            }
+        else:
+            payload = {"description": "Descrição da obra."}
+        return httpx.Response(200, json=payload, request=request)
+
+    monkeypatch.setattr(providers, "bounded_get", response)
+    lookup = providers.Lookup(rate_limiter=limiter)
+
+    result = providers.openlibrary(lookup, isbn)
+
+    assert result["description"] == "Descrição da obra."
+    assert request_times == [0.0, 1.0, 2.0]
+    assert clock.sleeps == [1.0, 1.0]
+
+
+def test_json_429_is_recorded_once_without_automatic_retry(monkeypatch):
+    clock = FakeTime()
+    limiter = HostRateLimiter(clock=clock.monotonic, sleep=clock.sleep, wall_clock=clock.wall)
+    calls = []
+
+    def rate_limited(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "4"},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(providers, "bounded_get", rate_limited)
+    lookup = providers.Lookup(rate_limiter=limiter)
+
+    assert lookup.json("https://openlibrary.org/api/books", {"q": "one"}) == {}
+
+    assert len(calls) == 1
+    assert lookup.request_metrics["openlibrary"]["http_429"] == 1
+    assert lookup.provider_failures.get("openlibrary", 0) == 0
+    assert limiter.events[0]["retry_after_seconds"] == 4.0
+
+
+def test_image_429_is_recorded_by_the_same_limiter(monkeypatch):
+    clock = FakeTime()
+    limiter = HostRateLimiter(clock=clock.monotonic, sleep=clock.sleep, wall_clock=clock.wall)
+    calls = []
+
+    def rate_limited(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(providers, "bounded_get", rate_limited)
+    lookup = providers.Lookup(rate_limiter=limiter)
+
+    assert lookup.image("https://covers.openlibrary.org/b/id/987-M.jpg") == ""
+
+    assert len(calls) == 1
+    assert limiter.events[0]["host"] == "covers.openlibrary.org"
+
+
+def test_non_brazilian_valid_isbn_uses_international_fallback_order(monkeypatch):
     isbn = "9786700000007"
     assert providers.normalized_identifier(isbn) == isbn
+    assert providers.classify_isbn(isbn) == "international"
     calls = []
     monkeypatch.setattr(
         providers, "openlibrary", lambda lookup, value: calls.append("openlibrary") or {}
@@ -38,7 +159,7 @@ def test_valid_isbn_without_range_classification_is_enriched_and_can_return_no_m
     assert not result.get("title")
 
 
-def test_candidate_resolver_uses_independent_field_priority_and_retains_origin():
+def test_candidate_resolver_uses_national_priority_for_each_field_and_retains_origin():
     candidates = [
         _candidate("openlibrary", "/books/OL1M", description="Descrição internacional"),
         _candidate("google", "vol-1", subjects=["História"]),
@@ -52,11 +173,8 @@ def test_candidate_resolver_uses_independent_field_priority_and_retains_origin()
     )
 
     assert resolved == {
-        "description": (
-            "Descrição internacional",
-            {"source": "openlibrary", "source_id": "/books/OL1M"},
-        ),
-        "subjects": (["História"], {"source": "google", "source_id": "vol-1"}),
+        "description": ("Sinopse CBL", {"source": "cbl", "source_id": "9788535914849"}),
+        "subjects": (["História"], {"source": "cbl", "source_id": "9788535914849"}),
     }
 
 
@@ -78,12 +196,7 @@ def test_candidate_resolver_skips_unknown_author_placeholder_and_uses_fallback()
     )
 
 
-def test_resolver_obeys_different_declared_priorities_for_different_fields(monkeypatch):
-    monkeypatch.setitem(
-        providers.FIELD_PRIORITIES,
-        "subjects",
-        ("google", "openlibrary", "cbl", "mercado-editorial"),
-    )
+def test_international_candidate_resolver_keeps_existing_provider_order():
     candidates = [
         _candidate("openlibrary", "/books/OL1M", description="Descrição OL", subjects=["OL"]),
         _candidate("google", "vol-1", description="Descrição Google", subjects=["Google"]),
@@ -96,7 +209,7 @@ def test_resolver_obeys_different_declared_priorities_for_different_fields(monke
     )
 
     assert resolved["description"][0] == "Descrição OL"
-    assert resolved["subjects"][0] == ["Google"]
+    assert resolved["subjects"][0] == ["OL"]
 
 
 def test_candidate_resolver_falls_back_per_field_without_replacing_present_values():
@@ -300,7 +413,7 @@ def test_enrichment_queries_each_needed_provider_once_and_stops_when_fields_reso
         FakeLookup(),
     )
 
-    assert calls == ["openlibrary", "google", "cbl", "mercado-editorial"]
+    assert calls == ["cbl", "openlibrary", "mercado-editorial"]
     assert result["subtitle"] == "Subtítulo CBL"
     assert result["description"] == "Sinopse Mercado"
     assert result["subjects"] == ["História"]
@@ -309,19 +422,14 @@ def test_enrichment_queries_each_needed_provider_once_and_stops_when_fields_reso
     assert result["cover_url"] == "https://res.cloudinary.com/julib/manual.jpg"
 
 
-def test_enrichment_waits_for_each_fields_higher_priority_source(monkeypatch):
-    monkeypatch.setitem(
-        providers.FIELD_PRIORITIES,
-        "subtitle",
-        ("mercado-editorial", "cbl", "openlibrary", "google"),
-    )
+def test_enrichment_uses_one_shared_isbn_priority_across_fields(monkeypatch):
     calls = []
 
     def fake_brazil(lookup, isbn, provider):
         calls.append(provider)
         value = "CBL" if provider == "cbl" else "Mercado"
         return providers.candidate(
-            {"subtitle": value, "description": value},
+            {"subtitle": value, "description": value, "subjects": [value]},
             "brasilapi",
             isbn,
             origin=provider,
@@ -352,6 +460,66 @@ def test_enrichment_waits_for_each_fields_higher_priority_source(monkeypatch):
         FakeLookup(),
     )
 
-    assert calls == ["mercado-editorial", "cbl"]
-    assert result["subtitle"] == "Mercado"
+    assert calls == ["cbl"]
+    assert result["subtitle"] == "CBL"
     assert result["description"] == "CBL"
+
+
+def test_field_attempt_report_contains_candidate_values_and_optimization(monkeypatch):
+    isbn = "9788535914849"
+    base = {
+        "isbn": isbn,
+        "title": "Título existente",
+        "authors": ["Autoria existente"],
+        "publisher": "",
+        "year": "2020",
+        "language": "pt",
+        "page_count": 100,
+        "edition": "1",
+        "subtitle": "",
+        "description": "",
+        "subjects": ["Assunto existente"],
+        "cover_url": "https://res.cloudinary.com/julib/manual.jpg",
+        "cover_id": "julib/manual",
+        "provenance": {"cover_url": {"source": "manual", "source_id": ""}},
+    }
+
+    def brazil(lookup, value, source):
+        data = (
+            {
+                "description": "Descrição CBL",
+                "title": "Título incidental da CBL",
+                "subtitle": "x" * 600,
+            }
+            if source == "cbl"
+            else {"publisher": "Editora", "description": "Descrição Mercado"}
+        )
+        return providers.candidate(data, "brasilapi", value, origin=source)
+
+    monkeypatch.setattr(providers, "brazil", brazil)
+    monkeypatch.setattr(providers, "openlibrary", lambda *args: {})
+    monkeypatch.setattr(providers, "google", lambda *args: [])
+    lookup = providers.Lookup()
+
+    providers.enrich_book(base, lookup)
+
+    description_attempts = lookup.field_provider_results["description"]
+    cbl = next(item for item in description_attempts if item["provider"] == "cbl")
+    mercado = next(item for item in description_attempts if item["provider"] == "mercado-editorial")
+    assert cbl["candidate_value"] == "Descrição CBL"
+    assert cbl["selected"] is True
+    assert cbl["outcome"] == "candidate_valid"
+    assert mercado["outcome"] == "optimization_skipped"
+    assert mercado["consultation"] == "provider_called_for_other_fields"
+    assert mercado["candidate_value"] == "Descrição Mercado"
+    assert mercado["selected"] is False
+    title_attempt = lookup.field_provider_results["title"][0]
+    assert title_attempt["outcome"] == "optimization_skipped"
+    assert title_attempt["reason"] == "field_already_present"
+    assert title_attempt["candidate_value"] is None
+    assert title_attempt["selected"] is False
+    subtitle_attempt = next(
+        item for item in lookup.field_provider_results["subtitle"] if item["provider"] == "cbl"
+    )
+    assert subtitle_attempt["outcome"] == "invalid_value"
+    assert subtitle_attempt["candidate_validation"] == "invalid"

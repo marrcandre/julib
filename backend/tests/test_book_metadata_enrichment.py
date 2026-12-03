@@ -4,8 +4,10 @@ from io import StringIO
 
 import httpx
 import pytest
+from django.conf import settings
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connection
 
 from library import services
 from library.models import Book, Library
@@ -511,10 +513,239 @@ def test_apply_report_counts_only_fields_persisted_after_locked_reread(tmp_path,
     )
 
     report = json.loads(report_path.read_text())
-    details = {row["field"]: row for row in report["details"] if row["book_id"] == book.pk}
     assert report["mode"] == "apply"
     assert report["summary"]["fields_filled"]["description"] == 0
     assert report["summary"]["fields_filled"]["subjects"] == 1
+    details = {row["field"]: row for row in report["details"] if row["book_id"] == book.pk}
     assert details["description"]["status"] == "erro"
     assert details["description"]["value"] is None
     assert details["subjects"]["status"] == "preenchido"
+
+
+def test_sandbox_apply_is_rejected_before_reading_library(monkeypatch):
+    from library.models import Library
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr(
+        Library.objects,
+        "get",
+        lambda **kwargs: pytest.fail("a biblioteca não deveria ser consultada"),
+    )
+
+    with pytest.raises(CommandError, match="sandbox.*prévia"):
+        call_command("enrich_books", library=99, delay=0, apply=True)
+
+
+def test_sandbox_direct_preview_requires_private_json_report_before_database(monkeypatch):
+    from library.management.commands import enrich_books
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr(
+        enrich_books,
+        "validate_sandbox_connection",
+        lambda: pytest.fail("relatório deve ser validado antes da conexão"),
+    )
+    with pytest.raises(CommandError, match="relatório JSON privado"):
+        call_command("enrich_books", library=999, delay=0)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sandbox_preview_selects_in_read_only_transaction_and_queries_after_it(
+    monkeypatch, tmp_path
+):
+    from library import providers
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr(
+        "library.management.commands.enrich_books.validate_sandbox_connection", lambda: None
+    )
+    library = Library.objects.create(name="Casa")
+    book = make_book(library)
+    original_get = Library.objects.get
+    original_select = __import__(
+        "library.management.commands.enrich_books", fromlist=["select_books"]
+    ).select_books
+
+    def assert_read_only():
+        assert connection.in_atomic_block
+        with connection.cursor() as cursor:
+            cursor.execute("SHOW transaction_read_only")
+            assert cursor.fetchone()[0] == "on"
+
+    def checked_get(**kwargs):
+        assert_read_only()
+        return original_get(**kwargs)
+
+    def checked_select(selected_library, limit, book_ids=None):
+        assert_read_only()
+        return original_select(selected_library, limit, book_ids)
+
+    def enrich(data, lookup=None):
+        assert not connection.in_atomic_block
+        return result(data, description="Descrição de prévia")
+
+    monkeypatch.setattr(Library.objects, "get", checked_get)
+    monkeypatch.setattr("library.management.commands.enrich_books.select_books", checked_select)
+    monkeypatch.setattr(providers, "enrich_book", enrich)
+
+    call_command(
+        "enrich_books",
+        library=library.pk,
+        delay=0,
+        report_format="json",
+        report_file=str(tmp_path / "preview.json"),
+        stdout=StringIO(),
+    )
+
+    book.refresh_from_db()
+    assert book.description == ""
+
+
+def test_sandbox_preview_report_tracks_execution_and_keeps_book_data_out_of_stdout(
+    tmp_path, monkeypatch
+):
+    from uuid import UUID
+
+    from library import providers
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr(
+        "library.management.commands.enrich_books.validate_sandbox_connection", lambda: None
+    )
+    library = Library.objects.create(name="Casa")
+    book = make_book(library, subtitle="Subtítulo já existente")
+    output = StringIO()
+    report_path = tmp_path / "preview.json"
+    monkeypatch.setattr(
+        providers,
+        "enrich_book",
+        lambda data, lookup=None: result(
+            data,
+            description="Descrição candidata",
+            subjects=["Ficção"],
+        ),
+    )
+
+    call_command(
+        "enrich_books",
+        library=library.pk,
+        limit=10,
+        delay=0,
+        host_delay=1.0,
+        report_format="json",
+        report_file=str(report_path),
+        stdout=output,
+    )
+
+    report = json.loads(report_path.read_text())
+    run = report["run"]
+    UUID(run["id"])
+    assert report["report_schema_version"] == 3
+    assert run["commit"]
+    assert run["version"] == "0.7.1"
+    assert run["parameters"] == {
+        "library": library.pk,
+        "limit": 10,
+        "delay": 0.0,
+        "host_delay": 1.0,
+        "host_429_cooldown": 30.0,
+        "book_ids_replay": False,
+        "mode": "preview",
+    }
+    assert run["provider_priority_policy"] == providers.provider_priority_policy()
+    assert run["selected_book_ids"] == [book.pk]
+    assert run["processed_book_ids"] == [book.pk]
+    assert run["state"] == "completed"
+    assert run["stop_reason"] is None
+    details = {item["field"]: item for item in report["details"]}
+    assert details["subtitle"]["existing_value"] == "Subtítulo já existente"
+    assert details["description"]["candidate_value"] == "Descrição candidata"
+    assert details["description"]["selected_provider"] == "cbl"
+    assert report["summary"]["fields_by_status"]["description"]["candidate_valid"] == 1
+    assert report["summary"]["fields_by_provider"]["description"]["cbl"] == 1
+    terminal_summary = next(
+        line.removeprefix("Resumo: ")
+        for line in output.getvalue().splitlines()
+        if line.startswith("Resumo: ")
+    )
+    assert json.loads(terminal_summary) == report["summary"]
+    assert report["summary"]["books_with_inconclusive_results"] == 1
+    assert report["summary"]["books_processing_completed"] == 1
+    assert report["summary"]["books_search_completed"] == 0
+    assert report["summary"]["books_without_new_metadata_after_completed_search"] == 0
+    assert book.title not in output.getvalue()
+    assert book.isbn not in output.getvalue()
+    assert "Descrição candidata" not in output.getvalue()
+    assert details["description"]["status"] == "candidate_valid"
+    assert details["description"]["value"] == "Descrição candidata"
+    assert details["subjects"]["status"] == "candidate_valid"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_partial_sandbox_report_counts_only_books_actually_processed(tmp_path, monkeypatch):
+    from library import providers
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr(
+        "library.management.commands.enrich_books.validate_sandbox_connection", lambda: None
+    )
+    library = Library.objects.create(name="Casa")
+    make_book(library)
+    make_book(library, isbn="9780261102217")
+
+    def interrupt_after_first(data, lookup=None):
+        for host in set(providers.PROVIDER_API_HOSTS.values()):
+            for _ in range(3):
+                lookup.rate_limiter.observe_failure(host)
+        return result(data, description="Candidata")
+
+    monkeypatch.setattr(providers, "enrich_book", interrupt_after_first)
+    report_path = tmp_path / "partial.json"
+    call_command(
+        "enrich_books",
+        library=library.pk,
+        limit=10,
+        delay=0,
+        report_format="json",
+        report_file=str(report_path),
+        stdout=StringIO(),
+    )
+
+    summary = json.loads(report_path.read_text())["summary"]
+    assert summary["books_selected"] == 2
+    assert summary["books_analyzed"] == 1
+    assert summary["books_not_processed"] == 1
+    assert summary["books_without_new_metadata"] == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_inconclusive_search_is_excluded_from_completed_search_no_match_count(
+    tmp_path, monkeypatch
+):
+    from library import providers
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr(
+        "library.management.commands.enrich_books.validate_sandbox_connection", lambda: None
+    )
+    library = Library.objects.create(name="Casa")
+    book = make_book(library)
+    monkeypatch.setattr(providers, "enrich_book", lambda data, lookup=None: data)
+    report_path = tmp_path / "inconclusive.json"
+
+    call_command(
+        "enrich_books",
+        library=library.pk,
+        limit=10,
+        delay=0,
+        report_format="json",
+        report_file=str(report_path),
+        stdout=StringIO(),
+    )
+
+    report = json.loads(report_path.read_text())
+    assert report["run"]["completed_book_ids"] == [book.pk]
+    assert report["run"]["search_completed_book_ids"] == []
+    assert report["summary"]["books_processing_completed"] == 1
+    assert report["summary"]["books_search_completed"] == 0
+    assert report["summary"]["books_without_new_metadata_after_completed_search"] == 0

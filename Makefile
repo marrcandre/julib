@@ -55,3 +55,41 @@ check-local:
 
 e2e-local:
 	DATABASE_URL=postgresql://julib:julib-local-only@127.0.0.1:5432/julib_e2e $(MAKE) e2e
+
+# Sandboxed commands load only .env.sandbox and discard inherited provider/database DSNs.
+SANDBOX_ENV = env -u DATABASE_URL -u MIGRATION_DATABASE_URL -u SUPABASE_DB_URL -u SUPABASE_URL -u SUPABASE_ANON_KEY -u SUPABASE_SERVICE_ROLE_KEY -u SUPABASE_ACCESS_TOKEN -u CLOUDINARY_URL -u CLOUDINARY_CLOUD_NAME -u CLOUDINARY_API_KEY -u CLOUDINARY_API_SECRET -u GOOGLE_CLIENT_ID -u GOOGLE_CLIENT_SECRET -u GOOGLE_BOOKS_API_KEY -u ALLOWED_EMAILS -u ADMIN_EMAIL -u SECRET_KEY -u APP_ORIGIN -u ALLOWED_HOSTS -u CSRF_TRUSTED_ORIGINS -u DEBUG -u SANDBOX_MODE -u E2E_API_URL -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE -u PGPASSFILE -u PGHOST -u PGPORT -u PGDATABASE -u PGUSER -u PGPASSWORD -u PGOPTIONS -u PGTARGETSESSIONATTRS uv run --env-file .env.sandbox --project backend
+
+.PHONY: sandbox-clone guard-sandbox migrate-sandbox check-sandbox backend-sandbox frontend-sandbox enrich-sandbox enrich-sandbox-csv
+sandbox-clone:
+	@test -f .env.sandbox || (echo 'Crie .env.sandbox a partir de .env.sandbox.example e configure DSNs locais.' >&2; exit 1)
+	$(SANDBOX_ENV) python scripts/clone_sandbox.py
+
+guard-sandbox:
+	$(SANDBOX_ENV) python backend/manage.py guard_sandbox
+
+migrate-sandbox:
+	$(SANDBOX_ENV) python backend/manage.py migrate_sandbox
+
+check-sandbox:
+	$(SANDBOX_ENV) python backend/manage.py check_sandbox
+
+backend-sandbox:
+	$(SANDBOX_ENV) python backend/manage.py guard_sandbox
+	$(SANDBOX_ENV) python backend/manage.py runserver 127.0.0.1:8001
+
+frontend-sandbox:
+	@env -u E2E_API_URL JULIB_MODE=sandbox npm run dev --prefix frontend -- --host 127.0.0.1 --port 5174 --strictPort
+
+ENRICH_LIBRARY ?=
+ENRICH_LIMIT ?= 10
+ENRICH_DELAY ?= 1.1
+ENRICH_HOST_DELAY ?= 1.0
+ENRICH_429_COOLDOWN ?= 30.0
+ENRICH_BOOK_IDS ?=
+enrich-sandbox:
+	@test -n "$(ENRICH_LIBRARY)" || (echo 'Informe ENRICH_LIBRARY=<id>.' >&2; exit 1)
+	@test -f .env.sandbox || (echo 'Arquivo .env.sandbox não encontrado.' >&2; exit 1)
+	@set -eu; umask 077; report_dir="$$HOME/.local/share/julib/sandbox-reports/$$(date +%Y%m%d-%H%M%S)-$$$$"; mkdir -p "$$report_dir"; chmod 700 "$$report_dir"; \
+	  $(SANDBOX_ENV) python backend/manage.py guard_sandbox; \
+	  $(SANDBOX_ENV) python backend/manage.py enrich_books --library "$(ENRICH_LIBRARY)" --limit "$(ENRICH_LIMIT)" --delay "$(ENRICH_DELAY)" --host-delay "$(ENRICH_HOST_DELAY)" --host-429-cooldown "$(ENRICH_429_COOLDOWN)" --book-ids "$(ENRICH_BOOK_IDS)" --report-format json --report-file "$$report_dir/enrichment.json"; \
+	  python scripts/enrichment_report_csv.py "$$report_dir/enrichment.json" "$$report_dir/enrichment.csv"

@@ -7,12 +7,17 @@ import Dialog from "primevue/dialog";
 import InputText from "primevue/inputtext";
 import Toast from "primevue/toast";
 import { api, post, setCsrf, type Session } from "./api";
+import { withSandboxConfirmation } from "./sandbox-mode";
+import SandboxBadge from "./components/SandboxBadge.vue";
 import { applyTheme, initialTheme, type ThemePreference } from "./theme";
 const appVersion = __APP_VERSION__;
+const sandboxMode = __JULIB_MODE__ === "sandbox";
 const session = ref<Session | null>(null),
   avatarFailed = ref(false),
   navigationOpen = ref(false),
   loading = ref(true),
+  sandboxBlocked = ref(false),
+  sandboxConfirmed = ref(!sandboxMode),
   error = ref(""),
   online = ref(navigator.onLine),
   createOpen = ref(false),
@@ -178,10 +183,10 @@ onMounted(async () => {
   window.addEventListener("online", syncOnline);
   window.addEventListener("offline", syncOnline);
   try {
-    const response = await api<
+    const response = await withSandboxConfirmation(sandboxMode, () => api<
       Omit<Session, "libraries" | "can_create_libraries"> &
         Partial<Pick<Session, "libraries" | "can_create_libraries">>
-    >("/session");
+    >("/session"), () => { sandboxConfirmed.value = true; });
     const s: Session = {
       ...response,
       can_create_libraries: response.can_create_libraries ?? false,
@@ -200,6 +205,7 @@ onMounted(async () => {
     session.value = s;
     setCsrf(s.csrf);
   } catch (e) {
+    if (sandboxMode && !sandboxConfirmed.value) sandboxBlocked.value = true;
     if (!(e as Error).message.includes("Entre com"))
       error.value = (e as Error).message;
   } finally {
@@ -290,6 +296,7 @@ onUnmounted(() => {
         ><RouterLink :to="libraryBase + '/locais'">Locais</RouterLink>
       </nav>
       <div class="header-actions">
+        <SandboxBadge v-if="sandboxMode" />
         <details v-if="session" class="account">
           <summary :aria-label="'Conta de ' + session.name">
             <img
@@ -397,11 +404,11 @@ onUnmounted(() => {
     <p v-if="loading" role="status" class="muted">Carregando sua biblioteca…</p>
     <template v-else
       ><RouterView
-        v-if="(session && (session.libraries.length > 0 || publicCollection || route.path === '/sobre' || route.path === '/convites/aceitar' || route.path === '/convites/criar' || route.path === '/administracao/convites')) || publicCollection || route.path === '/sobre' || route.path === '/convites/aceitar' || route.path === '/convites/criar' || route.path === '/administracao/convites'"
+        v-if="!sandboxBlocked && ((session && (session.libraries.length > 0 || publicCollection || route.path === '/sobre' || route.path === '/convites/aceitar' || route.path === '/convites/criar' || route.path === '/administracao/convites')) || publicCollection || route.path === '/sobre' || route.path === '/convites/aceitar' || route.path === '/convites/criar' || route.path === '/administracao/convites')"
         :key="String(route.params.libraryId || 'public')"
       />
       <section
-        v-else-if="session && session.libraries.length === 0 && !publicCollection && route.path !== '/sobre'"
+        v-else-if="!sandboxBlocked && session && session.libraries.length === 0 && !publicCollection && route.path !== '/sobre'"
         class="readable library-empty-state"
       >
         <div class="eyebrow">SUA BIBLIOTECA</div>
@@ -419,6 +426,11 @@ onUnmounted(() => {
           class="primary"
           @click="createOpen = true"
         />
+      </section>
+      <section v-else-if="sandboxBlocked" class="readable sandbox-blocked" role="alert">
+        <div class="eyebrow">AMBIENTE DE TESTE</div>
+        <h1>Isolamento não confirmado</h1>
+        <p>O backend não confirmou o modo sandbox. A sessão e o catálogo foram bloqueados.</p>
       </section>
       <section v-else class="welcome">
         <div class="eyebrow">SEU ACERVO, PERTO DE VOCÊ</div>
@@ -440,7 +452,7 @@ onUnmounted(() => {
           Acesso reservado às contas autorizadas da biblioteca.
         </p>
       </section>
-      <p v-if="error" class="error" role="alert">{{ error }}</p></template
+      <p v-if="error && !sandboxBlocked" class="error" role="alert">{{ error }}</p></template
     >
   </main>
   <Dialog

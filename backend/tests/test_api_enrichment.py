@@ -53,14 +53,17 @@ def test_incomplete_google_result_gets_exact_edition_fields_and_cover(monkeypatc
 
     monkeypatch.setattr("library.providers.bounded_get", get)
     result = search_books(ISBN)[0]
-    assert "openlibrary" in calls[0]
+    assert "brasilapi" in calls[0]
+    assert next(i for i, url in enumerate(calls) if "brasilapi" in url) < next(
+        i for i, url in enumerate(calls) if url.endswith("/api/books")
+    )
     assert calls.index(next(url for url in calls if "googleapis" in url)) > calls.index(
         next(url for url in calls if "openlibrary" in url and url.endswith("/api/books"))
     )
     assert result["publisher"] == "Companhia" and result["page_count"] == 416
     assert result["cover_url"].startswith("https://covers.openlibrary.org/")
     assert result["provenance"]["page_count"]["source"] == "openlibrary"
-    assert result["provenance"]["title"]["source"] == "openlibrary"
+    assert result["provenance"]["title"]["source"] == "cbl"
 
 
 def test_cbl_without_cover_does_not_hide_mercado_cover(monkeypatch):
@@ -248,7 +251,11 @@ def test_enrichment_endpoint_only_reads_external_data(client, member, monkeypatc
 
     lib = Library.objects.create(name="Casa")
     Membership.objects.create(library=lib, user=member)
-    monkeypatch.setattr(providers, "enrich_book", lambda data: {**data, "publisher": "Editora"})
+    monkeypatch.setattr(
+        providers,
+        "enrich_book",
+        lambda data, lookup=None: {**data, "publisher": "Editora"},
+    )
     response = client.post(
         "/api/v1/search/enrich",
         {"title": "Livro", "authors": ["Autor"]},
