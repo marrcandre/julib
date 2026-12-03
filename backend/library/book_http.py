@@ -32,6 +32,39 @@ async def read_response(
                 follow_redirects=False,
             ) as client:
                 async with client.stream("GET", url, params=params) as response:
+                    if response.status_code == 429:
+                        content_type = response.headers.get("content-type", "").lower()
+                        content_encoding = response.headers.get(
+                            "content-encoding", "identity"
+                        ).lower()
+                        content_length = response.headers.get("content-length", "")
+                        body = bytearray()
+                        if (
+                            ("application/json" in content_type or "+json" in content_type)
+                            and content_encoding in {"identity", ""}
+                            and not (content_length.isdigit() and int(content_length) > 8192)
+                        ):
+                            diagnostic_budget = max(
+                                0.0, min(0.2, deadline - time.monotonic() - 0.05)
+                            )
+                            try:
+                                if diagnostic_budget:
+                                    async with asyncio.timeout(diagnostic_budget):
+                                        async for chunk in response.aiter_raw(chunk_size=8192):
+                                            if len(body) + len(chunk) > 8192:
+                                                body.clear()
+                                                break
+                                            body.extend(chunk)
+                                else:
+                                    body.clear()
+                            except (TimeoutError, httpx.HTTPError):
+                                body.clear()
+                        return httpx.Response(
+                            response.status_code,
+                            headers=response.headers,
+                            content=bytes(body),
+                            request=response.request,
+                        )
                     if response.headers.get("content-encoding", "identity").lower() not in {
                         "identity",
                         "",

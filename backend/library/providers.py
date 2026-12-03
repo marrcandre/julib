@@ -20,13 +20,30 @@ from .metadata import (
     SUBTITLE_MAX_LENGTH,
     normalize_subjects,
 )
+from .rate_limit import HostRateLimiter
 from .services import normalize_isbn, optional_page_count
 
 HEADERS = {"User-Agent": "Julib/0.1 (personal-library; marcoandre@gmail.com)"}
 FIELDS = ("title", "authors", "publisher", "year", "language", "page_count", "edition")
 METADATA_FIELDS = (*FIELDS, "subtitle", "description", "subjects")
-PROVIDER_PRIORITIES = ("openlibrary", "google", "cbl", "mercado-editorial")
-FIELD_PRIORITIES = {field: PROVIDER_PRIORITIES for field in (*METADATA_FIELDS, "cover_url")}
+PROVIDER_PRIORITY_PROFILES = {
+    "brazilian": ("cbl", "openlibrary", "mercado-editorial", "google"),
+    "international": ("openlibrary", "google", "cbl", "mercado-editorial"),
+    "unknown": ("openlibrary", "google", "cbl", "mercado-editorial"),
+}
+PROVIDER_NAMES = tuple(
+    dict.fromkeys(
+        provider for profile in PROVIDER_PRIORITY_PROFILES.values() for provider in profile
+    )
+)
+# Compatibility alias for callers that need the pre-classification fallback order.
+PROVIDER_PRIORITIES = PROVIDER_PRIORITY_PROFILES["unknown"]
+PROVIDER_API_HOSTS = {
+    "openlibrary": "openlibrary.org",
+    "google": "www.googleapis.com",
+    "cbl": "brasilapi.com.br",
+    "mercado-editorial": "brasilapi.com.br",
+}
 FIELD_LIMITS = {"subtitle": SUBTITLE_MAX_LENGTH, "description": DESCRIPTION_MAX_LENGTH}
 IMAGE_HOSTS = {
     "books.google.com",
@@ -42,6 +59,11 @@ IMAGE_HOSTS = {
 }
 
 
+def all_provider_hosts_suspended(limiter: HostRateLimiter) -> bool:
+    """Return true only when every unique bibliographic API host is suspended."""
+    return all(limiter.is_suspended(host) for host in set(PROVIDER_API_HOSTS.values()))
+
+
 def normalized_identifier(value: Any) -> str:
     if not isinstance(value, str):
         return ""
@@ -49,6 +71,29 @@ def normalized_identifier(value: Any) -> str:
         return normalize_isbn(value)
     except ValidationError:
         return ""
+
+
+def classify_isbn(isbn: Any) -> str:
+    """Classify ISBN registration origin using the official Brazilian group ranges.
+
+    The International ISBN Agency assigns Brazil groups 978-65 and 978-85.
+    A checksum-valid ISBN outside those groups uses the international profile;
+    invalid or absent identifiers retain the previous fallback order.
+    """
+    normalized = normalized_identifier(isbn)
+    if not normalized:
+        return "unknown"
+    if normalized.startswith(("97865", "97885")):
+        return "brazilian"
+    return "international"
+
+
+def provider_priority_for_isbn(isbn: Any) -> tuple[str, ...]:
+    return PROVIDER_PRIORITY_PROFILES[classify_isbn(isbn)]
+
+
+def provider_priority_policy() -> dict[str, list[str]]:
+    return {key: list(value) for key, value in PROVIDER_PRIORITY_PROFILES.items()}
 
 
 class _DescriptionText(HTMLParser):
@@ -100,26 +145,204 @@ def plain_description(value: Any) -> str:
 
 
 class Lookup:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        rate_limiter: HostRateLimiter | None = None,
+        *,
+        sandbox_mode: bool = False,
+    ) -> None:
         self.deadline = time.monotonic() + 18
+        self.rate_limiter = rate_limiter
+        self.sandbox_mode = sandbox_mode
         self.failures = 0
         self.providers_queried: list[str] = []
         self.provider_failures: dict[str, int] = {}
         self.provider_outcomes: dict[str, str] = {}
         self.isbn_mismatches: set[str] = set()
+        self.request_metrics: dict[str, dict[str, int | float]] = {}
+        self.request_events: list[dict[str, Any]] = []
+        self.request_sequence: list[str] = []
+        self.provider_attempts: list[dict[str, Any]] = []
+        self.field_provider_results: dict[str, list[dict[str, Any]]] = {}
+        self.provider_call_sequence: list[str] = []
+        self.google_books_api_key_used = False
+        self.effective_priority: tuple[str, ...] = ()
+        self.isbn_classification = "unknown"
 
     def _provider(self, url: str, params: dict[str, Any]) -> str:
-        if "googleapis.com" in url:
+        host = (urlsplit(url).hostname or "").lower()
+        if host.endswith(("googleapis.com", "google.com", "googleusercontent.com")):
             name = "google"
-        elif "brasilapi.com.br" in url:
+        elif host.endswith("brasilapi.com.br"):
             name = str(params.get("providers") or "")
-        elif "openlibrary.org" in url:
+        elif host.endswith("openlibrary.org"):
             name = "openlibrary"
+        elif host.endswith("mercadoeditorial.org"):
+            name = "mercado-editorial"
+        elif host == "res.cloudinary.com":
+            name = "cloudinary"
         else:
             name = ""
         if name and name not in self.providers_queried:
             self.providers_queried.append(name)
         return name
+
+    def _metric(self, provider: str) -> dict[str, int | float]:
+        return self.request_metrics.setdefault(
+            provider,
+            {
+                "http_requests": 0,
+                "successful_responses": 0,
+                "not_found_responses": 0,
+                "http_429": 0,
+                "technical_failures": 0,
+                "deadline_exhaustions": 0,
+                "suppressed_requests": 0,
+                "wait_seconds": 0.0,
+            },
+        )
+
+    def _request(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None,
+        timeout: float,
+        max_bytes: int,
+    ) -> httpx.Response | None:
+        host = urlsplit(url).hostname or ""
+        provider = self._provider(url, params or {}) or "other"
+        metric = self._metric(provider)
+        if self.sandbox_mode and host.lower() == "res.cloudinary.com":
+            metric["suppressed_requests"] += 1
+            self.request_events.append(
+                {
+                    "provider": "cloudinary",
+                    "host": "res.cloudinary.com",
+                    "outcome": "suppressed",
+                    "reason": "sandbox_cloudinary_disabled",
+                }
+            )
+            return None
+        if self.rate_limiter:
+            before_wait = self.rate_limiter.wait_seconds_by_host.get(host, 0.0)
+            if not self.rate_limiter.before_request(host):
+                metric["suppressed_requests"] += 1
+                self.request_events.append(
+                    {
+                        "provider": provider,
+                        "host": host,
+                        "outcome": "suppressed",
+                        "reason": self.rate_limiter.suspension_reason(host),
+                    }
+                )
+                return None
+            after_wait = self.rate_limiter.wait_seconds_by_host.get(host, 0.0)
+            waited = after_wait - before_wait
+            metric["wait_seconds"] += waited
+            # Enforced pacing does not consume the per-book HTTP-response budget.
+            self.deadline += waited
+        metric["http_requests"] += 1
+        self.request_sequence.append(provider)
+        request_started = time.monotonic()
+        try:
+            response = bounded_get(
+                url,
+                params=params,
+                headers=HEADERS,
+                timeout=timeout,
+                deadline=self.deadline,
+                max_bytes=max_bytes,
+            )
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+            metric["technical_failures"] += 1
+            self.provider_failures[provider] = self.provider_failures.get(provider, 0) + 1
+            cause: BaseException = exc
+            while cause.__cause__ is not None:
+                cause = cause.__cause__
+            self.request_events.append(
+                {
+                    "provider": provider,
+                    "host": host,
+                    "endpoint": urlsplit(url).path,
+                    "outcome": "transport_failure",
+                    "elapsed_seconds": round(time.monotonic() - request_started, 3),
+                    "diagnostic": {
+                        "exception_type": type(exc).__name__,
+                        "cause_type": type(cause).__name__,
+                        "errno": getattr(cause, "errno", None),
+                    },
+                }
+            )
+            if self.rate_limiter:
+                self.rate_limiter.observe_failure(host)
+            raise
+        outcome = "successful" if 200 <= response.status_code < 300 else "http_error"
+        if response.status_code == 404:
+            metric["not_found_responses"] += 1
+            outcome = "not_found"
+        elif response.status_code == 429:
+            metric["http_429"] += 1
+            outcome = "http_429"
+        elif response.status_code >= 400:
+            metric["technical_failures"] += 1
+            self.provider_failures[provider] = self.provider_failures.get(provider, 0) + 1
+        elif 200 <= response.status_code < 300:
+            metric["successful_responses"] += 1
+        event: dict[str, Any] = {
+            "provider": provider,
+            "host": host,
+            "endpoint": urlsplit(url).path,
+            "status_code": response.status_code,
+            "outcome": outcome,
+            "elapsed_seconds": round(time.monotonic() - request_started, 3),
+        }
+        self.request_events.append(event)
+        if self.rate_limiter:
+            if not 200 <= response.status_code < 300:
+                self.rate_limiter.observe_response(host, response.status_code, response.headers)
+        if response.status_code >= 400 and response.status_code != 404:
+            event["diagnostic"] = self._http_error_diagnostic(response)
+        return response
+
+    @staticmethod
+    def _http_error_diagnostic(response: httpx.Response) -> dict[str, Any]:
+        """Keep only bounded, allowlisted provider error details; never store headers."""
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            return {"body_format": "non_json_or_invalid"}
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(error, dict):
+            return {"body_format": "json_without_error_object"}
+
+        def safe_text(value: str, limit: int = 100) -> str:
+            value = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_API_KEY]", value)
+            value = re.sub(
+                r"(?i)(key|token|secret|authorization)([=: ]+)\S+",
+                r"\1\2[REDACTED]",
+                value,
+            )
+            return value[:limit]
+
+        reasons = []
+        items = error.get("errors")
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("reason"), str):
+                reasons.append(safe_text(item["reason"]))
+        message = error.get("message")
+        if isinstance(message, str):
+            message = safe_text(message, limit=500)
+        else:
+            message = ""
+        status = error.get("status")
+        return {
+            "code": error.get("code") if isinstance(error.get("code"), int) else None,
+            "status": safe_text(status) if isinstance(status, str) else "",
+            "reason": reasons[0] if reasons else "",
+            "reasons": reasons[:8],
+            "message": message,
+        }
 
     def json(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
         provider = self._provider(url, params)
@@ -133,26 +356,46 @@ class Lookup:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             self.failures += 1
+            self._metric(provider or "other")["deadline_exhaustions"] = (
+                self._metric(provider or "other").get("deadline_exhaustions", 0) + 1
+            )
             if provider:
                 self.provider_failures[provider] = self.provider_failures.get(provider, 0) + 1
+            self.request_events.append(
+                {
+                    "provider": provider or "other",
+                    "host": urlsplit(url).hostname or "",
+                    "endpoint": urlsplit(url).path,
+                    "outcome": "deadline_exceeded",
+                    "diagnostic": {"reason": "per_book_deadline_exhausted"},
+                }
+            )
             return {}
         if "googleapis.com" in url and os.environ.get("GOOGLE_BOOKS_API_KEY"):
             params = {**params, "key": os.environ["GOOGLE_BOOKS_API_KEY"]}
+            self.google_books_api_key_used = True
         try:
-            response = bounded_get(
+            response = self._request(
                 url,
                 params=params,
-                headers=HEADERS,
                 timeout=min(4, remaining),
-                deadline=self.deadline,
                 max_bytes=1024 * 1024,
             )
+            if response is None:
+                return {}
+            if response.status_code == 429:
+                self.failures += 1
+                return {}
             if response.status_code == 404:
                 return {}
             response.raise_for_status()
             value = response.json()
             if not isinstance(value, dict):
-                return {}
+                raise ValueError("Provider response must be a JSON object")
+            if self.rate_limiter:
+                self.rate_limiter.observe_response(
+                    urlsplit(url).hostname or "", response.status_code, response.headers
+                )
             if (
                 value.get("items")
                 or value.get("docs")
@@ -163,13 +406,39 @@ class Lookup:
             return value
         except (httpx.HTTPError, ValueError, TypeError, AttributeError):
             self.failures += 1
-            if provider:
+            # _request already counted transport/HTTP failures; decoding failures need
+            # a separate technical event because the HTTP response itself succeeded.
+            last_event = self.request_events[-1] if self.request_events else {}
+            if (
+                provider
+                and last_event.get("provider") == provider
+                and last_event.get("outcome") == "successful"
+            ):
+                last_event["outcome"] = "invalid_response"
+                last_event["diagnostic"] = {"reason": "invalid_json_or_response_shape"}
                 self.provider_failures[provider] = self.provider_failures.get(provider, 0) + 1
+                metric = self._metric(provider)
+                metric["successful_responses"] = max(0, metric["successful_responses"] - 1)
+                metric["technical_failures"] += 1
+                if self.rate_limiter:
+                    self.rate_limiter.observe_failure(urlsplit(url).hostname or "")
             return {}
 
     def image(self, value: Any) -> str:
         url = safe_image_url(value)
         if not url:
+            return ""
+        if self.sandbox_mode and urlsplit(url).hostname == "res.cloudinary.com":
+            metric = self._metric("cloudinary")
+            metric["suppressed_requests"] += 1
+            self.request_events.append(
+                {
+                    "provider": "cloudinary",
+                    "host": "res.cloudinary.com",
+                    "outcome": "suppressed",
+                    "reason": "sandbox_cloudinary_disabled",
+                }
+            )
             return ""
         key = "book-image:v3:" + hashlib.sha256(url.encode()).hexdigest()
         saved = cache.get(key)
@@ -178,16 +447,28 @@ class Lookup:
         for _ in range(3):
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:
+                host = urlsplit(url).hostname or ""
+                provider = self._provider(url, {}) or "other"
+                self._metric(provider)["deadline_exhaustions"] += 1
+                self.request_events.append(
+                    {
+                        "provider": provider,
+                        "host": host,
+                        "endpoint": urlsplit(url).path,
+                        "outcome": "deadline_exceeded",
+                        "diagnostic": {"reason": "per_book_deadline_exhausted"},
+                    }
+                )
                 return ""
             try:
-                response = bounded_get(
+                response = self._request(
                     url,
-                    headers=HEADERS,
+                    params=None,
                     timeout=min(4, remaining),
-                    deadline=self.deadline,
                     max_bytes=5 * 1024 * 1024,
-                    follow_redirects=False,
                 )
+                if response is None or response.status_code == 429:
+                    return ""
                 if response.status_code in {301, 302, 303, 307, 308}:
                     url = safe_image_url(urljoin(url, response.headers.get("location", "")))
                     if not url:
@@ -350,6 +631,8 @@ def _provider_value(field: str, value: Any) -> Any:
     if field == "authors":
         if value == ["Autoria desconhecida"]:
             return []
+        if not isinstance(value, list):
+            return []
         return [name.strip() for name in value if isinstance(name, str) and name.strip()]
     if field == "page_count":
         return optional_page_count(value)
@@ -366,7 +649,7 @@ def resolve_candidates(
         return {}
     resolved: dict[str, tuple[Any, dict[str, Any]]] = {}
     for field in fields:
-        priorities = FIELD_PRIORITIES.get(field, ())
+        priorities = provider_priority_for_isbn(isbn)
         for provider in priorities:
             for item in candidates:
                 if _provider_for(item, field) != provider:
@@ -522,7 +805,7 @@ def openlibrary(lookup: Lookup, isbn: str) -> dict[str, Any]:
         str(data.get("key") or f"ISBN:{isbn}"),
     )
 
-    for field in METADATA_FIELDS:
+    for field in (*METADATA_FIELDS, "cover_url"):
         if not result.get(field) and extra.get(field):
             result[field] = extra[field]
             result["provenance"][field] = extra["provenance"][field]
@@ -605,6 +888,10 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
     if not isbn:
         return result
     result["isbn"] = isbn
+    classification = classify_isbn(isbn)
+    priority = provider_priority_for_isbn(isbn)
+    lookup.isbn_classification = classification
+    lookup.effective_priority = priority
     origins = result.setdefault("provenance", {})
     own_cover = result.get("cover_url") and (
         origins.get("cover_url", {}).get("source") == "manual"
@@ -626,15 +913,90 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
     requested_fields = {field for field in METADATA_FIELDS if missing(result.get(field))}
     candidates: list[dict[str, Any]] = []
     queried: set[str] = set()
+    provider_attempts: list[dict[str, Any]] = []
+    provider_candidates: dict[str, dict[str, Any]] = {}
+    provider_call_sequence: list[str] = []
+    cover_probe_results: dict[str, str] = {}
 
     def fetch(source: str) -> dict[str, Any]:
         queried.add(source)
+        provider_call_sequence.append(source)
+        event_start = len(getattr(lookup, "request_events", []))
         extra = sources[source]()
+        events = getattr(lookup, "request_events", [])[event_start:]
+        event_outcomes = [event.get("outcome") for event in events]
+        if extra and any(
+            outcome
+            in {
+                "http_429",
+                "transport_failure",
+                "http_error",
+                "invalid_response",
+                "deadline_exceeded",
+            }
+            for outcome in event_outcomes
+        ):
+            audit_outcome = "match_with_provider_failure"
+        elif any(outcome == "http_429" for outcome in event_outcomes):
+            audit_outcome = "http_429"
+        elif any(outcome == "suppressed" for outcome in event_outcomes):
+            audit_outcome = "consultation_suppressed"
+        elif any(
+            outcome in {"transport_failure", "http_error", "invalid_response", "deadline_exceeded"}
+            for outcome in event_outcomes
+        ):
+            audit_outcome = "provider_failure"
+        elif extra:
+            audit_outcome = "match"
+        elif source in getattr(lookup, "isbn_mismatches", set()):
+            audit_outcome = "isbn_mismatch"
+        elif not events:
+            audit_outcome = "cache_or_no_http_request"
+        else:
+            audit_outcome = "no_result"
+        effective_http_requests = sum(
+            event.get("outcome")
+            in {
+                "successful",
+                "http_error",
+                "not_found",
+                "http_429",
+                "transport_failure",
+                "invalid_response",
+            }
+            for event in events
+        )
+        consultation = (
+            "circuit_suppressed"
+            if events and all(event.get("outcome") == "suppressed" for event in events)
+            else "http_request"
+            if effective_http_requests
+            else "not_consulted"
+            if any(event.get("outcome") == "deadline_exceeded" for event in events)
+            else "cache_or_no_http_request"
+        )
+        provider_attempts.append(
+            {
+                "provider": source,
+                "outcome": audit_outcome,
+                "consultation": consultation,
+                "effective_http_requests": effective_http_requests,
+                "suppressed_requests": sum(
+                    event.get("outcome") == "suppressed" for event in events
+                ),
+            }
+        )
+        if extra:
+            provider_candidates[source] = extra
         if hasattr(lookup, "provider_outcomes"):
             if extra:
                 lookup.provider_outcomes[source] = "match"
             elif source in getattr(lookup, "isbn_mismatches", set()):
                 lookup.provider_outcomes[source] = "isbn_mismatch"
+            elif audit_outcome == "http_429":
+                lookup.provider_outcomes[source] = "http_429"
+            elif audit_outcome == "consultation_suppressed":
+                lookup.provider_outcomes[source] = "suppressed"
             elif source in getattr(lookup, "provider_failures", {}):
                 lookup.provider_outcomes[source] = "failure"
             else:
@@ -650,7 +1012,7 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
         for field in METADATA_FIELDS:
             if field not in requested_fields:
                 continue
-            priorities = FIELD_PRIORITIES[field]
+            priorities = priority
             selected = resolve_candidates(candidates, isbn, {field}).get(field)
             selected_source = selected[1]["source"] if selected else ""
             selected_rank = (
@@ -691,7 +1053,7 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
         result.setdefault("provenance", {})[field] = origin
 
     if not result.get("cover_url"):
-        for source in FIELD_PRIORITIES["cover_url"]:
+        for source in priority:
             if source not in queried:
                 fetch(source)
             extra = next(
@@ -704,22 +1066,242 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
             )
             if not extra:
                 continue
+            event_start = len(getattr(lookup, "request_events", []))
             image = lookup.image(extra["cover_url"])
             if image:
                 origin = extra.get("provenance", {}).get("cover_url", {})
                 result["cover_url"] = image
                 result.setdefault("provenance", {})["cover_url"] = {**origin, "url": image}
+                cover_probe_results[source] = "candidate_valid"
                 break
+            image_events = getattr(lookup, "request_events", [])[event_start:]
+            outcomes = {event.get("outcome") for event in image_events}
+            if "http_429" in outcomes:
+                cover_probe_results[source] = "http_429"
+            elif "suppressed" in outcomes:
+                cover_probe_results[source] = "consultation_suppressed"
+            elif outcomes & {
+                "transport_failure",
+                "http_error",
+                "invalid_response",
+                "deadline_exceeded",
+            }:
+                cover_probe_results[source] = "provider_failure"
+            else:
+                cover_probe_results[source] = "not_found"
+
+    field_provider_results: dict[str, list[dict[str, Any]]] = {}
+    actual_attempts = {str(attempt["provider"]): attempt for attempt in provider_attempts}
+    for field in (*METADATA_FIELDS, "cover_url"):
+        attempts = []
+        selected = resolve_candidates(candidates, isbn, {field}).get(field)
+        selected_provider = str(selected[1].get("source") or "") if selected else ""
+        if field == "cover_url" and result.get("cover_url"):
+            selected_provider = str(
+                result.get("provenance", {}).get("cover_url", {}).get("source") or ""
+            )
+        selected_rank = priority.index(selected_provider) if selected_provider in priority else None
+        for provider_rank, provider in enumerate(priority):
+            attempt = actual_attempts.get(provider)
+            if field == "cover_url":
+                cover_item = provider_candidates.get(provider, {})
+                raw_cover = cover_item.get("cover_url")
+                if own_cover:
+                    attempts.append(
+                        {
+                            "provider": provider,
+                            "outcome": "optimization_skipped",
+                            "consultation": (
+                                "provider_called_for_other_fields"
+                                if attempt
+                                else "skipped_optimization"
+                            ),
+                            "candidate_value": None,
+                            "candidate_validation": "not_evaluated_existing_value",
+                            "selected": False,
+                            "qualitative_review": "not_performed",
+                            "reason": "field_already_present",
+                        }
+                    )
+                    continue
+                if provider in cover_probe_results:
+                    outcome = cover_probe_results[provider]
+                    consultation = (
+                        "circuit_suppressed"
+                        if outcome == "consultation_suppressed"
+                        else "http_request"
+                    )
+                    attempts.append(
+                        {
+                            "provider": provider,
+                            "outcome": outcome,
+                            "consultation": consultation,
+                            "candidate_value": raw_cover,
+                            "candidate_validation": (
+                                "verified_image"
+                                if outcome == "candidate_valid"
+                                else "image_not_verified"
+                            ),
+                            "selected": outcome == "candidate_valid",
+                            "qualitative_review": "not_performed",
+                            "reason": outcome,
+                        }
+                    )
+                elif selected_rank is not None and provider_rank > selected_rank:
+                    attempts.append(
+                        {
+                            "provider": provider,
+                            "outcome": "optimization_skipped",
+                            "consultation": (
+                                "provider_called_for_other_fields"
+                                if attempt
+                                else "skipped_optimization"
+                            ),
+                            "candidate_value": raw_cover,
+                            "candidate_validation": "not_verified_optimization_skipped",
+                            "selected": False,
+                            "qualitative_review": "not_performed",
+                            "reason": "higher_priority_cover_found",
+                        }
+                    )
+                elif attempt is not None:
+                    if attempt["outcome"] == "http_429":
+                        outcome, reason = "http_429", "provider_rate_limited"
+                    elif attempt["outcome"] == "consultation_suppressed":
+                        outcome, reason = "consultation_suppressed", "host_circuit_open"
+                    elif attempt["outcome"] in {
+                        "provider_failure",
+                        "match_with_provider_failure",
+                    }:
+                        outcome, reason = "provider_failure", "provider_request_failed"
+                    elif attempt["outcome"] == "isbn_mismatch":
+                        outcome, reason = "isbn_mismatch", "provider_record_isbn_mismatch"
+                    else:
+                        outcome, reason = "not_found", "provider_returned_no_cover_url"
+                    attempts.append(
+                        {
+                            "provider": provider,
+                            "outcome": outcome,
+                            "consultation": str(attempt["consultation"]),
+                            "candidate_value": raw_cover,
+                            "candidate_validation": "not_available",
+                            "selected": False,
+                            "qualitative_review": "not_performed",
+                            "reason": reason,
+                        }
+                    )
+                else:
+                    attempts.append(
+                        {
+                            "provider": provider,
+                            "outcome": "not_consulted",
+                            "consultation": "not_consulted",
+                            "candidate_value": raw_cover,
+                            "candidate_validation": "not_evaluated",
+                            "selected": False,
+                            "qualitative_review": "not_performed",
+                            "reason": "provider_not_needed_for_cover",
+                        }
+                    )
+                continue
+            item = provider_candidates.get(provider)
+            raw = item.get(field) if item else None
+            raw_present = raw not in (None, "", [])
+            normalized = _provider_value(field, raw) if raw_present else None
+            has_candidate = normalized not in (None, "", [])
+            selected_candidate = (
+                has_candidate and provider == selected_provider and field in requested_fields
+            )
+            if field not in requested_fields:
+                outcome = "optimization_skipped"
+                reason = "field_already_present"
+                consultation = (
+                    "provider_called_for_other_fields" if attempt else "skipped_optimization"
+                )
+            elif selected_rank is not None and provider_rank > selected_rank:
+                outcome = "optimization_skipped"
+                reason = "higher_priority_candidate_found"
+                consultation = (
+                    "provider_called_for_other_fields" if attempt else "skipped_optimization"
+                )
+            elif has_candidate:
+                outcome = "candidate_valid"
+                reason = "selected" if selected_candidate else "valid_candidate_not_selected"
+                consultation = (
+                    str(attempt["consultation"]) if attempt else "cache_or_no_http_request"
+                )
+            elif raw_present:
+                outcome = "invalid_value"
+                reason = "provider_value_rejected_by_normalization_or_field_limits"
+                consultation = (
+                    str(attempt["consultation"]) if attempt else "cache_or_no_http_request"
+                )
+            elif attempt is None:
+                outcome = "not_consulted"
+                reason = "provider_not_needed_for_remaining_fields"
+                consultation = "not_consulted"
+            elif attempt["outcome"] == "isbn_mismatch":
+                outcome = "isbn_mismatch"
+                reason = "provider_record_isbn_mismatch"
+                consultation = str(attempt["consultation"])
+            elif attempt["outcome"] == "http_429":
+                outcome = "http_429"
+                reason = "provider_rate_limited"
+                consultation = str(attempt["consultation"])
+            elif attempt["outcome"] == "consultation_suppressed":
+                outcome = "consultation_suppressed"
+                reason = "host_circuit_open"
+                consultation = str(attempt["consultation"])
+            elif attempt["outcome"] in {"provider_failure", "match_with_provider_failure"}:
+                outcome = "provider_failure"
+                reason = "provider_request_failed"
+                consultation = str(attempt["consultation"])
+            else:
+                outcome = "not_found"
+                reason = "provider_returned_no_candidate_for_field"
+                consultation = str(attempt["consultation"])
+            attempts.append(
+                {
+                    "provider": provider,
+                    "outcome": outcome,
+                    "consultation": consultation,
+                    "candidate_value": (
+                        None
+                        if field not in requested_fields
+                        else normalized
+                        if has_candidate
+                        else raw
+                        if raw_present
+                        else None
+                    ),
+                    "candidate_validation": (
+                        "not_evaluated_existing_value"
+                        if field not in requested_fields
+                        else "valid"
+                        if has_candidate
+                        else "invalid"
+                        if raw_present
+                        else "no_candidate"
+                    ),
+                    "selected": selected_candidate,
+                    "qualitative_review": "not_performed",
+                    "reason": reason,
+                }
+            )
+        field_provider_results[field] = attempts
+    lookup.provider_attempts = provider_attempts
+    lookup.field_provider_results = field_provider_results
+    lookup.provider_call_sequence = provider_call_sequence
     return result
 
 
-def search_books(query: str) -> list[dict[str, Any]]:
+def search_books(query: str, *, sandbox_mode: bool = False) -> list[dict[str, Any]]:
     query = query.strip()[:200]
     if len(query) < 2:
         raise ValidationError("Informe pelo menos dois caracteres.")
     raw_isbn = query[5:].strip() if query.lower().startswith("isbn:") else query
     isbn = normalized_identifier(raw_isbn)
-    lookup = Lookup()
+    lookup = Lookup(sandbox_mode=sandbox_mode)
     if isbn:
         result = enrich_book({"isbn": isbn}, lookup)
         if result.get("title"):
