@@ -7,6 +7,7 @@ import cloudinary.utils
 from django.core.exceptions import ValidationError
 
 from .models import Library
+from .sandbox import cloudinary_write_allowed
 
 
 def configure() -> Any:
@@ -21,6 +22,7 @@ def configure() -> Any:
 
 
 def signature(library: Library) -> dict[str, Any]:
+    cloudinary_write_allowed()
     config = configure()
     params = {
         "timestamp": int(time.time()),
@@ -38,6 +40,7 @@ def signature(library: Library) -> dict[str, Any]:
 
 
 def verify_upload(library: Library, public_id: str) -> dict[str, str]:
+    cloudinary_write_allowed()
     configure()
     if not public_id.startswith(f"julib/{library.pk}/"):
         raise ValidationError("Imagem não pertence à biblioteca.")

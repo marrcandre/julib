@@ -5,6 +5,7 @@ import dj_database_url
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEBUG = os.environ.get("DEBUG", "false").lower() == "true"
+SANDBOX_MODE = os.environ.get("SANDBOX_MODE", "false").lower() == "true"
 SECRET_KEY = os.environ.get("SECRET_KEY", "local-tests-only-change-before-production")
 ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1,testserver").split(",")
 INSTALLED_APPS = [
@@ -34,6 +35,8 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
+if SANDBOX_MODE:
+    MIDDLEWARE.insert(0, "library.middleware.SandboxDatabaseGuardMiddleware")
 ROOT_URLCONF = "config.urls"
 TEMPLATES = [
     {
@@ -86,6 +89,9 @@ ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").lower()
 LOGIN_REDIRECT_URL = "/livros"
 LOGOUT_REDIRECT_URL = "/"
 SESSION_COOKIE_HTTPONLY = True
+if SANDBOX_MODE:
+    SESSION_COOKIE_NAME = "julib_sandbox_session"
+    CSRF_COOKIE_NAME = "julib_sandbox_csrf"
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 CSRF_TRUSTED_ORIGINS = [

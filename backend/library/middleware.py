@@ -3,9 +3,28 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
-from django.http import HttpRequest, HttpResponse, HttpResponseForbidden
+from django.http import HttpRequest, HttpResponse, HttpResponseForbidden, JsonResponse
 
 from .auth import technical
+from .sandbox import validate_sandbox_connection
+
+
+class SandboxDatabaseGuardMiddleware:
+    """Validate the active loopback sandbox database before serving each request."""
+
+    def __init__(self, get_response: Any) -> None:
+        self.get_response = get_response
+
+    def __call__(self, request: HttpRequest) -> HttpResponse:
+        if settings.SANDBOX_MODE:
+            try:
+                validate_sandbox_connection()
+            except Exception:
+                return JsonResponse(
+                    {"detail": "Sandbox local indisponível."},
+                    status=503,
+                )
+        return self.get_response(request)
 
 
 class PrivacyMiddleware:

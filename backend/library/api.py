@@ -3,9 +3,11 @@ from datetime import timedelta
 from typing import Any, Literal, cast
 
 from allauth.socialaccount.models import SocialAccount
+from django.conf import settings
 from django.contrib.auth import logout
 from django.contrib.messages import get_messages
 from django.core.exceptions import ValidationError
+from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import HttpRequest, HttpResponseForbidden
@@ -47,6 +49,7 @@ from .models import (
 )
 from .presentation import book_data, candidate_credits, loan_data
 from .readiness import database_ready
+from .sandbox import validate_sandbox_connection
 
 api = NinjaAPI(
     title="Julib API",
@@ -89,7 +92,14 @@ def health(request: HttpRequest) -> dict[str, str]:
 
 @api.get("/health/ready", auth=None, response={200: dict[str, str], 503: dict[str, str]})
 def ready(request: HttpRequest) -> Status[dict[str, str]]:
+    if getattr(settings, "SANDBOX_MODE", False):
+        try:
+            validate_sandbox_connection()
+        except CommandError:
+            return Status(503, {"status": "unavailable"})
     if database_ready():
+        if getattr(settings, "SANDBOX_MODE", False):
+            return Status(200, {"status": "ok", "mode": "sandbox"})
         return Status(200, {"status": "ok"})
     return Status(503, {"status": "unavailable"})
 
@@ -677,13 +687,20 @@ def return_book(request: HttpRequest, pk: int, payload: s.ReturnIn) -> dict[str,
 @api.get("/search")
 def search(request: HttpRequest, q: str) -> list[dict[str, Any]]:
     require_library(request)
-    return [candidate_credits(result) for result in providers.search_books(q)]
+    return [
+        candidate_credits(result)
+        for result in providers.search_books(q, sandbox_mode=settings.SANDBOX_MODE)
+    ]
 
 
 @api.post("/search/enrich")
 def enrich_search(request: HttpRequest, payload: s.BookIn) -> dict[str, Any]:
     require_library(request)
-    return candidate_credits(providers.enrich_book(payload.model_dump()))
+    return candidate_credits(
+        providers.enrich_book(
+            payload.model_dump(), providers.Lookup(sandbox_mode=settings.SANDBOX_MODE)
+        )
+    )
 
 
 @api.post("/media/sign")

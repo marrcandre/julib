@@ -85,3 +85,21 @@ def test_signed_upload_accepts_cloudinary_url(monkeypatch):
     assert data["api_key"] == "url-key"
     assert "url-secret" not in str(data)
     assert len(data["signature"]) == 40
+
+
+def test_sandbox_blocks_signature_and_verification_before_cloudinary(monkeypatch):
+    import cloudinary.api
+    from django.conf import settings
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setenv("CLOUDINARY_URL", "cloudinary://key:secret@cloud")
+    monkeypatch.setattr(
+        cloudinary.api,
+        "resource",
+        lambda *_: pytest.fail("SDK do Cloudinary não deve ser chamado no sandbox"),
+    )
+    lib = Library(pk=2)
+    with pytest.raises(ValidationError, match="Cloudinary"):
+        signature(lib)
+    with pytest.raises(ValidationError, match="Cloudinary"):
+        verify_upload(lib, "julib/2/cover")

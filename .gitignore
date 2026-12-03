@@ -10,6 +10,7 @@ __pycache__/
 .env.*
 !.env.example
 !.env.local.example
+!.env.sandbox.example
 node_modules/
 dist/
 coverage/

@@ -52,3 +52,31 @@ def test_head_monitor_checks_database_with_same_status_and_no_body(monkeypatch):
 
     monkeypatch.setattr(DatabaseWrapper, "get_new_connection", broken)
     assert client.head("/api/v1/health/ready").status_code == 503
+
+
+def test_readiness_confirms_sandbox_only_when_sandbox_mode(monkeypatch):
+    from django.conf import settings
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr("library.api.validate_sandbox_connection", lambda: None)
+    sandbox = Client().get("/api/v1/health/ready")
+    assert sandbox.status_code == 200
+    assert sandbox.json() == {"status": "ok", "mode": "sandbox"}
+    monkeypatch.setattr(settings, "SANDBOX_MODE", False)
+    normal = Client().get("/api/v1/health/ready")
+    assert normal.json() == {"status": "ok"}
+
+
+def test_readiness_does_not_confirm_sandbox_when_connection_guard_fails(monkeypatch):
+    from django.conf import settings
+    from django.core.management.base import CommandError
+
+    monkeypatch.setattr(settings, "SANDBOX_MODE", True, raising=False)
+    monkeypatch.setattr(
+        "library.api.validate_sandbox_connection",
+        lambda: (_ for _ in ()).throw(CommandError("wrong database")),
+        raising=False,
+    )
+    response = Client().get("/api/v1/health/ready")
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable"}
