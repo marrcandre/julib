@@ -1,5 +1,40 @@
 # Melhorias solicitadas
 
+## Manutenção do ambiente de desenvolvimento local — 27/11/2026
+
+Três investigações independentes, não executadas nesta preparação do sandbox:
+
+### Atualizar Node.js para uma versão LTS compatível
+
+- [ ] Conferir a matriz de suporte do Node e a versão mínima exigida pelas dependências de frontend antes de atualizar a versão local.
+- [ ] Validar testes/build do frontend sem alteração automática de dependências ou publicação.
+
+### Investigar vulnerabilidades de dependências de desenvolvimento do frontend
+
+- [ ] Identificar a cadeia de dependências afetada (incluindo Vitest/tinypool) e confirmar avisos e versões corrigidas por fontes oficiais.
+- [ ] Planejar atualização mínima compatível e validar testes/build; não executar `npm audit fix` indiscriminadamente.
+
+### Inventariar bancos e volumes PostgreSQL locais
+
+- [ ] Fazer inventário de bases, containers e volumes, identificando finalidade, proprietário e último uso.
+- [ ] Propor descarte individual com cópia/backup quando necessário; não remover bancos ou volumes sem autorização explícita.
+
+## Avaliação bibliográfica futura — 27/11/2026
+
+- [ ] Configurar uma chave Google Books de forma independente e segura em `.env.sandbox`; não reutilizar credenciais OAuth.
+- [ ] Verificar no Google Cloud as quotas disponíveis antes de novas execuções; não alterar cotas sem autorização.
+- [ ] Validar prévias com todos os provedores operacionais, respeitando limites e sem `--apply` até aprovação específica.
+- [ ] Comparar cobertura dos provedores no acervo completo, preservando amostras e limites de requisição.
+- [ ] Medir cobertura por idioma, país, editora e gênero bibliográfico.
+- [ ] Avaliar qualidade por campo, idioma, edição, ISBN e provedor.
+- [ ] Avaliar a qualidade das descrições com revisão bibliográfica qualitativa.
+- [ ] Normalizar e avaliar semanticamente os assuntos bibliográficos, mantendo-os separados das tags pessoais.
+- [ ] Identificar subtítulos redundantes ou divergentes em relação aos títulos cadastrados.
+- [ ] Avaliar o enriquecimento de capas com salvaguardas e revisão explícita.
+- [ ] Executar uma amostra representativa e, depois de revisar os resultados, considerar a cobertura completa apenas no sandbox.
+- [ ] Rever a política de prioridade somente com evidência comparativa mais abrangente.
+- [ ] Planejar enriquecimento pela interface como fase funcional futura; não faz parte do sandbox atual.
+
 ## Automatizar backups de produção e validar recuperação periódica
 
 Registrada em 19/11/2026 após a [validação operacional do backup](operations.md#validação-operacional--19112026). Status: proposta futura, com requisitos sujeitos a revisão; nenhuma automação implementada ou ativada por este registro. O workflow de backup permanece `disabled_manually` e `DEPLOY_ENABLED=false`. A implementação e a ativação exigem autorização própria.
