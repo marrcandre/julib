@@ -235,7 +235,9 @@ def test_429_diagnostic_is_allowlisted_and_redacts_api_key(monkeypatch):
                 "error": {
                     "code": 429,
                     "status": "RESOURCE_EXHAUSTED",
-                    "message": "Quota exceeded for key AIzaSyabcdefghijklmnopqrstuvwxyz0123456789",
+                    "message": "Quota exceeded for key "
+                    + "AIzaSy"
+                    + "abcdefghijklmnopqrstuvwxyz0123456789",
                     "errors": [{"reason": "rateLimitExceeded"}],
                 }
             },
