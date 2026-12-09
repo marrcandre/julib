@@ -1,3 +1,13 @@
+## Preparação da interface de enriquecimento — v0.8.0 — 09/12/2026
+
+Implementado na branch `codex/julib-v0-8-enrichment`: catálogo de livros incompletos, preview de candidatos e edições, seleção por campo e aplicação individual sequencial em lotes de até dez. Controles de quota, cooldown/circuit e reservas ficam no PostgreSQL; recibos guardam identificadores, hashes e estados, sem candidatos ou valores bibliográficos. A migration `0020` é aditiva e mantém as novas tabelas sem acesso de clientes; o procedimento `secure_database --tables` concede permissões somente à role `julib_app`. Capas são aplicadas como URLs externas validadas, sem upload Cloudinary.
+
+Prioridades por classe de ISBN, proveniência, fallback por campo, distinção entre consulta inconclusiva e ausência de candidato, e apoio à descoberta de edição sem ISBN estão implementados. A interface permite interromper novas consultas/applies do lote e preserva resultados já concluídos. O sandbox bloqueia Google Books enquanto quota/restrições compartilhadas não estão confirmadas e bloqueia escritas Cloudinary.
+
+A avaliação manual em `julib_sandbox` foi aprovada pelo responsável do projeto. Revisão independente final detectou o encaminhamento ausente de `Retry-After` fracionário/suprimido; o código foi corrigido, recebeu dois testes de regressão e uma nova revisão independente confirmou a correção sem outros achados. A validação final passou: `make check-local` com 489 testes backend aprovados e 1 ignorado, 92 testes frontend, Ruff, formatação Python, mypy, Django, migration check, typecheck e build; `make e2e-local` passou nas 44 jornadas. `make guard-sandbox` e `make check-sandbox` passaram. `npm audit --omit=dev` reportou zero vulnerabilidades; a auditoria completa encontrou 11 apenas em dependências de desenvolvimento, registrada no backlog. As auditorias Python com e sem dependências de desenvolvimento não encontraram vulnerabilidades conhecidas.
+
+Documentação e versão do candidato foram preparadas. A versão pública permanece `v0.7.1`. Backup pré-publicação, migration Supabase, integração à `main`, deployments Vercel e GitHub Release ainda estão pendentes.
+
 # Entrega inicial — 04/11/2026
 
 Este arquivo é um histórico cronológico: números e pendências das primeiras seções refletem o momento de cada registro. Para a situação consolidada e as lacunas ainda abertas, consulte a [verificação de requisitos de 05/11/2026](reviews/2026-11-05-requisitos-e-proximas-entregas.md).

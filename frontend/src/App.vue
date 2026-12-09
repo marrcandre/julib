@@ -42,12 +42,16 @@ const activeLibrary = computed(() => {
       ? currentSession.libraries.find(
           (library) => library.id === savedLibrary(currentSession.user_id),
         ) ||
-        (currentSession.libraries.length === 1 ? currentSession.libraries[0] : undefined)
+        (currentSession.libraries.length === 1
+          ? currentSession.libraries[0]
+          : undefined)
       : undefined)
   );
 });
 const libraryBase = computed(() =>
-  activeLibrary.value ? `/bibliotecas/${activeLibrary.value.id}` : "/bibliotecas",
+  activeLibrary.value
+    ? `/bibliotecas/${activeLibrary.value.id}`
+    : "/bibliotecas",
 );
 const libraryName = computed(() => {
   const current = publicCollection.value
@@ -78,6 +82,7 @@ function scopedPath(path: string, libraryId: number): string {
   if (path === "/livros") return `${base}/livros`;
   if (path.startsWith("/livros/")) return `${base}${path}`;
   if (path === "/emprestimos") return `${base}/emprestimos`;
+  if (path === "/enriquecer") return `${base}/enriquecer`;
   if (path === "/locais") return `${base}/locais`;
   if (path === "/importar") return `${base}/importar`;
   if (path === "/configuracoes") return `${base}/configuracoes`;
@@ -100,7 +105,9 @@ async function normalizeLibraryRoute() {
     return;
   }
   const routeId = Number(route.params.libraryId);
-  const validRouteLibrary = currentSession.libraries.find((item) => item.id === routeId);
+  const validRouteLibrary = currentSession.libraries.find(
+    (item) => item.id === routeId,
+  );
   const remembered = savedLibrary(currentSession.user_id);
   const selected =
     validRouteLibrary ||
@@ -110,7 +117,11 @@ async function normalizeLibraryRoute() {
   currentSession.library = selected.name;
   const target = scopedPath(route.path, selected.id);
   if (target !== route.path)
-    await router.replace({ path: target, query: route.query, hash: route.hash });
+    await router.replace({
+      path: target,
+      query: route.query,
+      hash: route.hash,
+    });
 }
 function switchLibrary(libraryId: number) {
   if (!session.value) return;
@@ -119,7 +130,8 @@ function switchLibrary(libraryId: number) {
   void router.push(`/bibliotecas/${libraryId}/livros`);
 }
 async function createLibrary() {
-  if (!session.value || !session.value.can_create_libraries || creating.value) return;
+  if (!session.value || !session.value.can_create_libraries || creating.value)
+    return;
   creating.value = true;
   createError.value = "";
   try {
@@ -152,8 +164,10 @@ watch(
 );
 watch(theme, applyTheme, { immediate: true });
 const pageTitle = computed(() => {
-  if (route.path.endsWith("/livros") || route.path.includes("/livros/")) return "Livros";
+  if (route.path.endsWith("/livros") || route.path.includes("/livros/"))
+    return "Livros";
   if (route.path.endsWith("/emprestimos")) return "Empréstimos";
+  if (route.path.endsWith("/enriquecer")) return "Enriquecer livros";
   if (route.path.endsWith("/locais")) return "Locais";
   if (route.path.endsWith("/importar")) return "Importar livros";
   if (route.path.endsWith("/configuracoes")) return "Configurações";
@@ -183,10 +197,17 @@ onMounted(async () => {
   window.addEventListener("online", syncOnline);
   window.addEventListener("offline", syncOnline);
   try {
-    const response = await withSandboxConfirmation(sandboxMode, () => api<
-      Omit<Session, "libraries" | "can_create_libraries"> &
-        Partial<Pick<Session, "libraries" | "can_create_libraries">>
-    >("/session"), () => { sandboxConfirmed.value = true; });
+    const response = await withSandboxConfirmation(
+      sandboxMode,
+      () =>
+        api<
+          Omit<Session, "libraries" | "can_create_libraries"> &
+            Partial<Pick<Session, "libraries" | "can_create_libraries">>
+        >("/session"),
+      () => {
+        sandboxConfirmed.value = true;
+      },
+    );
     const s: Session = {
       ...response,
       can_create_libraries: response.can_create_libraries ?? false,
@@ -245,14 +266,20 @@ onUnmounted(() => {
       >
         <summary
           class="brand"
-          :aria-label="(libraryName || 'Bibliotecas') + ' — selecionar biblioteca'"
+          :aria-label="
+            (libraryName || 'Bibliotecas') + ' — selecionar biblioteca'
+          "
           :title="libraryName"
         >
           <i class="pi pi-book" aria-hidden="true" />
           <span class="brand-name">{{ libraryName || "Bibliotecas" }}</span>
           <i class="pi pi-chevron-down library-chevron" aria-hidden="true" />
         </summary>
-        <div class="library-menu" role="menu" aria-label="Bibliotecas disponíveis">
+        <div
+          class="library-menu"
+          role="menu"
+          aria-label="Bibliotecas disponíveis"
+        >
           <button
             v-for="library in session.libraries"
             :key="library.id"
@@ -262,14 +289,21 @@ onUnmounted(() => {
             @click="switchLibrary(library.id)"
           >
             <span>{{ library.name || "Julib" }}</span>
-            <i v-if="activeLibrary?.id === library.id" class="pi pi-check" aria-hidden="true" />
+            <i
+              v-if="activeLibrary?.id === library.id"
+              class="pi pi-check"
+              aria-hidden="true"
+            />
           </button>
           <button
             v-if="session.can_create_libraries"
             type="button"
             role="menuitem"
             class="new-library-option"
-            @click="createOpen = true; libraryMenu && (libraryMenu.open = false)"
+            @click="
+              createOpen = true;
+              libraryMenu && (libraryMenu.open = false);
+            "
           >
             <i class="pi pi-plus" aria-hidden="true" /> Nova biblioteca
           </button>
@@ -290,10 +324,14 @@ onUnmounted(() => {
       <nav v-if="session" class="desktop-nav" aria-label="Navegação principal">
         <RouterLink
           :to="libraryBase + '/livros'"
-          :class="{ 'section-active': route.path.endsWith('/livros') || route.path.includes('/livros/') }"
+          :class="{
+            'section-active':
+              route.path.endsWith('/livros') || route.path.includes('/livros/'),
+          }"
           >Livros</RouterLink
         ><RouterLink :to="libraryBase + '/emprestimos'">Empréstimos</RouterLink
-        ><RouterLink :to="libraryBase + '/locais'">Locais</RouterLink>
+        ><RouterLink :to="libraryBase + '/locais'">Locais</RouterLink
+        ><RouterLink :to="libraryBase + '/enriquecer'">Enriquecer</RouterLink>
       </nav>
       <div class="header-actions">
         <SandboxBadge v-if="sandboxMode" />
@@ -360,11 +398,16 @@ onUnmounted(() => {
     <nav class="drawer-navigation" aria-label="Navegação principal">
       <RouterLink
         :to="libraryBase + '/livros'"
-        :class="{ 'section-active': route.path.endsWith('/livros') || route.path.includes('/livros/') }"
+        :class="{
+          'section-active':
+            route.path.endsWith('/livros') || route.path.includes('/livros/'),
+        }"
         @click="navigationOpen = false"
         ><i class="pi pi-book" aria-hidden="true" />Livros</RouterLink
       >
-      <RouterLink :to="libraryBase + '/emprestimos'" @click="navigationOpen = false"
+      <RouterLink
+        :to="libraryBase + '/emprestimos'"
+        @click="navigationOpen = false"
         ><i
           class="pi pi-arrow-up-right"
           aria-hidden="true"
@@ -372,6 +415,12 @@ onUnmounted(() => {
       >
       <RouterLink :to="libraryBase + '/locais'" @click="navigationOpen = false"
         ><i class="pi pi-map-marker" aria-hidden="true" />Locais</RouterLink
+      >
+      <RouterLink
+        :to="libraryBase + '/enriquecer'"
+        @click="navigationOpen = false"
+        ><i class="pi pi-sparkles" aria-hidden="true" />Enriquecer
+        livros</RouterLink
       >
       <RouterLink
         v-if="activeLibrary?.role === 'admin'"
@@ -386,7 +435,8 @@ onUnmounted(() => {
         v-if="session?.technical"
         to="/administracao/convites"
         @click="navigationOpen = false"
-        ><i class="pi pi-link" aria-hidden="true" />Convites de criação</RouterLink
+        ><i class="pi pi-link" aria-hidden="true" />Convites de
+        criação</RouterLink
       >
     </nav>
   </Drawer>
@@ -397,18 +447,39 @@ onUnmounted(() => {
   <main
     class="container"
     :class="{
-      'catalog-main': pageTitle === 'Livros' && !route.path.includes('/livros/'),
+      'catalog-main':
+        pageTitle === 'Livros' && !route.path.includes('/livros/'),
       'book-detail-main': /\/livros\/[^/]+$/.test(route.path),
     }"
   >
     <p v-if="loading" role="status" class="muted">Carregando sua biblioteca…</p>
     <template v-else
       ><RouterView
-        v-if="!sandboxBlocked && ((session && (session.libraries.length > 0 || publicCollection || route.path === '/sobre' || route.path === '/convites/aceitar' || route.path === '/convites/criar' || route.path === '/administracao/convites')) || publicCollection || route.path === '/sobre' || route.path === '/convites/aceitar' || route.path === '/convites/criar' || route.path === '/administracao/convites')"
+        v-if="
+          !sandboxBlocked &&
+          ((session &&
+            (session.libraries.length > 0 ||
+              publicCollection ||
+              route.path === '/sobre' ||
+              route.path === '/convites/aceitar' ||
+              route.path === '/convites/criar' ||
+              route.path === '/administracao/convites')) ||
+            publicCollection ||
+            route.path === '/sobre' ||
+            route.path === '/convites/aceitar' ||
+            route.path === '/convites/criar' ||
+            route.path === '/administracao/convites')
+        "
         :key="String(route.params.libraryId || 'public')"
       />
       <section
-        v-else-if="!sandboxBlocked && session && session.libraries.length === 0 && !publicCollection && route.path !== '/sobre'"
+        v-else-if="
+          !sandboxBlocked &&
+          session &&
+          session.libraries.length === 0 &&
+          !publicCollection &&
+          route.path !== '/sobre'
+        "
         class="readable library-empty-state"
       >
         <div class="eyebrow">SUA BIBLIOTECA</div>
@@ -417,7 +488,8 @@ onUnmounted(() => {
           Crie sua primeira biblioteca para começar a organizar o acervo.
         </p>
         <p v-else class="muted">
-          Sua conta ainda não está associada a uma biblioteca. Solicite acesso ao administrador.
+          Sua conta ainda não está associada a uma biblioteca. Solicite acesso
+          ao administrador.
         </p>
         <Button
           v-if="session.can_create_libraries"
@@ -427,10 +499,17 @@ onUnmounted(() => {
           @click="createOpen = true"
         />
       </section>
-      <section v-else-if="sandboxBlocked" class="readable sandbox-blocked" role="alert">
+      <section
+        v-else-if="sandboxBlocked"
+        class="readable sandbox-blocked"
+        role="alert"
+      >
         <div class="eyebrow">AMBIENTE DE TESTE</div>
         <h1>Isolamento não confirmado</h1>
-        <p>O backend não confirmou o modo sandbox. A sessão e o catálogo foram bloqueados.</p>
+        <p>
+          O backend não confirmou o modo sandbox. A sessão e o catálogo foram
+          bloqueados.
+        </p>
       </section>
       <section v-else class="welcome">
         <div class="eyebrow">SEU ACERVO, PERTO DE VOCÊ</div>
@@ -452,7 +531,9 @@ onUnmounted(() => {
           Acesso reservado às contas autorizadas da biblioteca.
         </p>
       </section>
-      <p v-if="error && !sandboxBlocked" class="error" role="alert">{{ error }}</p></template
+      <p v-if="error && !sandboxBlocked" class="error" role="alert">
+        {{ error }}
+      </p></template
     >
   </main>
   <Dialog
@@ -498,7 +579,9 @@ onUnmounted(() => {
         ><a href="mailto:marcoandre@gmail.com">Contato</a
         ><RouterLink to="/sobre#apoie">Apoie este projeto</RouterLink>
       </div>
-      <div class="copyright">Marco André Mendes <span>v{{ appVersion }}</span></div>
+      <div class="copyright">
+        Marco André Mendes <span>v{{ appVersion }}</span>
+      </div>
     </div>
   </footer>
 </template>

@@ -1,4 +1,5 @@
 import hashlib
+import math
 from datetime import timedelta
 from typing import Any, Literal, cast
 
@@ -6,11 +7,11 @@ from allauth.socialaccount.models import SocialAccount
 from django.conf import settings
 from django.contrib.auth import logout
 from django.contrib.messages import get_messages
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.http import HttpRequest, HttpResponseForbidden
+from django.http import HttpRequest, HttpResponseForbidden, JsonResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -32,6 +33,8 @@ from . import (
 )
 from . import schemas as s
 from .auth import AllowedSession, permitted, require_library, require_membership, technical
+from .enrichment import ALLOWED_FIELDS, EnrichmentService, apply_preview, create_preview_token
+from .enrichment_controls import ControlLimited, ControlUnavailable, EnrichmentControls
 from .models import (
     Book,
     Copy,
@@ -57,6 +60,16 @@ api = NinjaAPI(
     auth=AllowedSession(),
     docs_decorator=lambda view: tools_only(view),
 )
+
+_RETRY_AFTER_HEADER = {
+    "Retry-After": {
+        "description": "Segundos até uma nova tentativa.",
+        "schema": {"type": "integer", "minimum": 1},
+    }
+}
+_ENRICHMENT_RETRY_OPENAPI = {
+    "responses": {200: {"headers": _RETRY_AFTER_HEADER}, 429: {"headers": _RETRY_AFTER_HEADER}}
+}
 
 
 def tools_only(view: Any) -> Any:
@@ -473,6 +486,247 @@ def books_query(library: Any) -> Any:
     return Book.objects.filter(library=library).prefetch_related("tags", "copies__loans")
 
 
+def _enrichment_missing_query(field: str) -> Q:
+    if field == "authors":
+        return Q(authors=[]) | Q(authors=["Autoria desconhecida"])
+    if field == "cover_url":
+        return Q(cover_url="", cover_id="")
+    if field == "page_count":
+        return Q(page_count__isnull=True)
+    if field == "subjects":
+        return Q(subjects=[])
+    return Q(**{field: ""})
+
+
+@api.get("/books/enrichment/catalog", response=s.EnrichmentCatalogOut)
+def enrichment_catalog(
+    request: HttpRequest,
+    q: str = "",
+    missing: str = "",
+    page: int = 1,
+    page_size: int = Query(24, ge=1, le=100),
+) -> dict[str, Any]:
+    library = require_library(request)
+    if missing and missing not in ALLOWED_FIELDS:
+        raise ValidationError("Filtro de campo inválido.")
+    fields = (missing,) if missing else ALLOWED_FIELDS
+    queryset = Book.objects.filter(library=library)
+    if q:
+        query = q.strip()[:200]
+        queryset = queryset.filter(
+            Q(title__icontains=query) | Q(authors__icontains=query) | Q(isbn__icontains=query)
+        )
+    if missing:
+        queryset = queryset.filter(_enrichment_missing_query(missing))
+    counts = {field: queryset.filter(_enrichment_missing_query(field)).count() for field in fields}
+    incomplete_query = Q()
+    for field in ALLOWED_FIELDS:
+        incomplete_query |= _enrichment_missing_query(field)
+    incomplete = Book.objects.filter(library=library).filter(incomplete_query).count()
+    total = queryset.count()
+    page = min(max(1, page), max(1, (total + page_size - 1) // page_size))
+    items = []
+    for book in queryset.order_by("title", "pk")[(page - 1) * page_size : page * page_size]:
+        eligibility = EnrichmentService.eligibility(book, ALLOWED_FIELDS)
+        items.append(
+            {
+                "id": book.pk,
+                "title": book.title,
+                "authors": book.authors,
+                "isbn": book.isbn,
+                "missing_fields": list(eligibility.eligible),
+                "complete": not eligibility.eligible,
+            }
+        )
+    return {
+        "items": items,
+        "total": total,
+        "incomplete": incomplete,
+        "counts": counts,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def _retry_response(
+    seconds: int, detail: str = "Consulta limitada; tente novamente depois."
+) -> JsonResponse:
+    response = JsonResponse({"detail": detail}, status=429)
+    response["Retry-After"] = str(max(1, int(seconds)))
+    return response
+
+
+def _enrichment_provider_limits(lookup: providers.Lookup) -> list[dict[str, Any]]:
+    return [
+        {
+            "provider": event.get("provider"),
+            "host": event.get("host"),
+            "state": "limited",
+            "retry_after_seconds": event.get("retry_after_seconds"),
+        }
+        for event in lookup.request_events
+        if event.get("outcome") in {"suppressed", "http_429"}
+    ]
+
+
+def _enrichment_response(lookup: providers.Lookup, payload: dict[str, Any]) -> JsonResponse:
+    response = JsonResponse(payload)
+    retry_after = 0.0
+    for event in lookup.request_events:
+        seconds = event.get("retry_after_seconds")
+        if (
+            event.get("outcome") in {"http_429", "suppressed"}
+            and isinstance(seconds, (int, float))
+            and math.isfinite(seconds)
+        ):
+            retry_after = max(retry_after, seconds)
+    if retry_after:
+        response["Retry-After"] = str(max(1, math.ceil(retry_after)))
+    return response
+
+
+def _reserve_enrichment_operation(
+    controls: EnrichmentControls, request: HttpRequest, library: Library, nonce: Any, kind: str
+) -> None:
+    controls.reserve_operation(nonce, request.user.pk, library.pk, kind=kind)
+
+
+@api.post(
+    "/books/{pk}/enrichment/editions",
+    response={200: s.EditionDiscoveryOut, 429: s.EnrichmentRateLimitedOut},
+    openapi_extra=_ENRICHMENT_RETRY_OPENAPI,
+)
+def enrichment_editions(request: HttpRequest, pk: int) -> dict[str, Any] | JsonResponse:
+    library = require_library(request)
+    book = get_object_or_404(Book, library=library, pk=pk)
+    controls = EnrichmentControls()
+    from uuid import uuid4
+
+    nonce = uuid4()
+    try:
+        _reserve_enrichment_operation(controls, request, library, nonce, "lookup")
+        lookup = providers.Lookup.shared(
+            nonce=nonce, paced=True, sandbox_mode=bool(settings.SANDBOX_MODE)
+        )
+        items = EnrichmentService.discover_editions(
+            book, lookup=lookup, user_id=cast(User, request.user).pk
+        )
+        return _enrichment_response(
+            lookup,
+            {
+                "items": [item.__dict__ for item in items],
+                "provider_limits": _enrichment_provider_limits(lookup),
+                "usage_summary": lookup.usage_summary,
+            },
+        )
+    except ControlLimited as exc:
+        return _retry_response(exc.retry_after)
+    except ControlUnavailable as exc:
+        raise HttpError(503, "Os controles de consulta estão indisponíveis.") from exc
+    finally:
+        controls.finish_operation(nonce)
+
+
+@api.post(
+    "/books/{pk}/enrichment/preview",
+    response={200: s.EnrichmentPreviewOut, 429: s.EnrichmentRateLimitedOut},
+    openapi_extra=_ENRICHMENT_RETRY_OPENAPI,
+)
+def enrichment_preview(
+    request: HttpRequest, pk: int, payload: s.EnrichmentPreviewIn
+) -> dict[str, Any] | JsonResponse:
+    library = require_library(request)
+    book = get_object_or_404(Book, library=library, pk=pk)
+    controls = EnrichmentControls()
+    from uuid import uuid4
+
+    nonce = uuid4()
+    try:
+        _reserve_enrichment_operation(controls, request, library, nonce, "lookup")
+        lookup = providers.Lookup.shared(
+            nonce=nonce, paced=True, sandbox_mode=bool(settings.SANDBOX_MODE)
+        )
+        result = EnrichmentService.preview(
+            book,
+            payload.fields,
+            lookup=lookup,
+            edition_ref=payload.edition_ref,
+            user_id=cast(User, request.user).pk,
+        )
+        token, expires_at = create_preview_token(
+            book, user_id=cast(User, request.user).pk, per_field=result.per_field
+        )
+        return _enrichment_response(
+            lookup,
+            {
+                "preview_token": token,
+                "expires_at": expires_at,
+                "per_field": result.per_field,
+                "provider_limits": _enrichment_provider_limits(lookup),
+                "usage_summary": lookup.usage_summary,
+            },
+        )
+    except ControlLimited as exc:
+        return _retry_response(exc.retry_after)
+    except ControlUnavailable as exc:
+        raise HttpError(503, "Os controles de consulta estão indisponíveis.") from exc
+    finally:
+        controls.finish_operation(nonce)
+
+
+@api.post(
+    "/books/{pk}/enrichment/apply",
+    response={200: s.EnrichmentApplyOut, 429: s.EnrichmentRateLimitedOut},
+    openapi_extra=_ENRICHMENT_RETRY_OPENAPI,
+)
+def enrichment_apply(
+    request: HttpRequest, pk: int, payload: s.EnrichmentApplyIn
+) -> dict[str, Any] | JsonResponse:
+    library = require_library(request)
+    controls = EnrichmentControls()
+    from uuid import uuid4
+
+    nonce = uuid4()
+    try:
+        _reserve_enrichment_operation(controls, request, library, nonce, "apply")
+        lookup = providers.Lookup.shared(
+            nonce=nonce, paced=True, sandbox_mode=bool(settings.SANDBOX_MODE)
+        )
+        result = apply_preview(
+            book_id=pk,
+            library=library,
+            user_id=cast(User, request.user).pk,
+            preview_token=payload.preview_token,
+            selected_fields=payload.selected_fields,
+            lookup=lookup,
+            pending_invite_id=(
+                pending.pk
+                if (pending := invites.valid_pending_invite(request)) is not None
+                else None
+            ),
+        )
+        return _enrichment_response(
+            lookup,
+            {
+                "applied": result["applied"],
+                "preserved": result["preserved"],
+                "conflicts": result["conflicts"],
+                "cover_status": result["cover_status"],
+                "provider_limits": _enrichment_provider_limits(lookup),
+                "usage_summary": lookup.usage_summary,
+                "book": book_data(result["book"]),
+            },
+        )
+    except ControlLimited as exc:
+        return _retry_response(exc.retry_after)
+    except ControlUnavailable as exc:
+        raise HttpError(503, "Os controles de aplicação estão indisponíveis.") from exc
+    except PermissionDenied as exc:
+        raise HttpError(403, "Acesso à biblioteca revogado.") from exc
+    finally:
+        controls.finish_operation(nonce)
+
+
 @api.get("/books", response=s.CatalogOut)
 def books(
     request: HttpRequest,
@@ -689,18 +943,14 @@ def search(request: HttpRequest, q: str) -> list[dict[str, Any]]:
     require_library(request)
     return [
         candidate_credits(result)
-        for result in providers.search_books(q, sandbox_mode=settings.SANDBOX_MODE)
+        for result in providers.search_books(q, lookup=providers.Lookup.shared())
     ]
 
 
 @api.post("/search/enrich")
 def enrich_search(request: HttpRequest, payload: s.BookIn) -> dict[str, Any]:
     require_library(request)
-    return candidate_credits(
-        providers.enrich_book(
-            payload.model_dump(), providers.Lookup(sandbox_mode=settings.SANDBOX_MODE)
-        )
-    )
+    return candidate_credits(providers.enrich_book(payload.model_dump(), providers.Lookup.shared()))
 
 
 @api.post("/media/sign")
@@ -711,15 +961,23 @@ def sign_media(request: HttpRequest) -> dict[str, Any]:
 @api.post("/books/{pk}/cover")
 def attach_cover(request: HttpRequest, pk: int, payload: s.MediaIn) -> dict[str, str]:
     lib = require_library(request)
-    book = services.owned(Book, lib, pk)
+    current = services.owned(Book, lib, pk)
+    if (current.cover_id or current.cover_url) and current.cover_id != payload.public_id:
+        raise HttpError(409, "Este livro já possui uma capa.")
     data = media.verify_upload(lib, payload.public_id)
-    book.cover_id = data["cover_id"]
-    book.cover_url = data["cover_url"]
-    book.provenance = {
-        **book.provenance,
-        "cover_url": {"source": "manual", "source_id": "", "url": data["cover_url"]},
-    }
-    book.save(update_fields=["cover_id", "cover_url", "provenance"])
+    with transaction.atomic():
+        book = get_object_or_404(Book.objects.select_for_update(), library=lib, pk=pk)
+        if book.cover_id or book.cover_url:
+            if book.cover_id == data["cover_id"] and book.cover_url == data["cover_url"]:
+                return data
+            raise HttpError(409, "Este livro já possui uma capa.")
+        book.cover_id = data["cover_id"]
+        book.cover_url = data["cover_url"]
+        book.provenance = {
+            **book.provenance,
+            "cover_url": {"source": "manual", "source_id": "", "url": data["cover_url"]},
+        }
+        book.save(update_fields=["cover_id", "cover_url", "provenance"])
     return data
 
 

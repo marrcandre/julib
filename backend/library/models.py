@@ -1,3 +1,4 @@
+from datetime import timedelta
 from typing import Any
 
 from django.conf import settings
@@ -11,6 +12,7 @@ from django.core.validators import (
 )
 from django.db import models
 from django.db.models import Q
+from django.db.models.lookups import Exact
 from django.utils import timezone
 
 from .metadata import (
@@ -500,4 +502,109 @@ class Registration(Owned):
                 fields=["id", "library"], name="unique_registration_library_id"
             ),
             models.UniqueConstraint(fields=["library", "key"], name="unique_registration_key"),
+        ]
+
+
+class EnrichmentControlState(models.Model):
+    """Shared provider/bucket state and short-lived idempotency/lease records."""
+
+    key = models.CharField(primary_key=True, max_length=160)
+    scope = models.CharField(max_length=100, default="")
+    tokens = models.FloatField(default=0)
+    updated_at = models.DateTimeField()
+    next_request_at = models.DateTimeField(null=True)
+    blocked_until = models.DateTimeField(null=True)
+    lease_until = models.DateTimeField(null=True)
+    expires_at = models.DateTimeField(null=True, db_index=True)
+    failures = models.PositiveIntegerField(default=0)
+    rate_limits = models.PositiveIntegerField(default=0)
+    day = models.DateField(null=True)
+    requests = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        indexes = [models.Index(fields=["scope", "lease_until"], name="enrich_active_leases")]
+        constraints = [
+            models.CheckConstraint(condition=Q(tokens__gte=0), name="enrich_nonnegative_tokens"),
+        ]
+
+
+RECEIPT_FIELDS = (
+    "title",
+    "subtitle",
+    "authors",
+    "publisher",
+    "year",
+    "language",
+    "edition",
+    "page_count",
+    "description",
+    "subjects",
+    "cover_url",
+)
+RECEIPT_STATES = ("reserved", "applied", "partially_applied", "expired")
+
+
+def _no_receipt_path(path):
+    return ~models.Func(
+        "fields",
+        models.Value(path),
+        function="jsonb_path_exists",
+        output_field=models.BooleanField(),
+    )
+
+
+class EnrichmentApplyReceipt(models.Model):
+    """Identifiers and field digests only. Kept for one day after signed expiry."""
+
+    nonce = models.UUIDField(primary_key=True)
+    user_id = models.PositiveBigIntegerField()
+    library_id = models.PositiveBigIntegerField()
+    book_id = models.PositiveBigIntegerField()
+    state = models.CharField(max_length=20, default="reserved")
+    fields = models.JSONField(default=dict)
+    token_expires_at = models.DateTimeField()
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(state__in=RECEIPT_STATES), name="enrich_receipt_state"
+            ),
+            models.CheckConstraint(
+                condition=Q(expires_at__gte=models.F("token_expires_at"))
+                & Q(expires_at__lte=models.F("token_expires_at") + timedelta(days=1)),
+                name="enrich_receipt_retention",
+            ),
+            models.CheckConstraint(
+                condition=Exact(
+                    models.Func("fields", function="jsonb_typeof", output_field=models.CharField()),
+                    models.Value("object"),
+                )
+                & _no_receipt_path('strict $ ? (@.type() == "object").* ? (@.type() != "object")')
+                & _no_receipt_path(
+                    '$.* ? (@.type() == "object").keyvalue() ? ('
+                    + " && ".join(
+                        f'@.key != "{key}"'
+                        for key in ("candidate_hash", "persisted_hash", "state", "at")
+                    )
+                    + ")"
+                )
+                & _no_receipt_path(
+                    'strict $ ? (@.type() == "object").keyvalue() ? ('
+                    + " && ".join(f'@.key != "{key}"' for key in RECEIPT_FIELDS)
+                    + ")"
+                )
+                & _no_receipt_path("""$.* ? (
+                    @.type() != "object"
+                    || !(exists(@.candidate_hash)) || @.candidate_hash.type() != "string"
+                    || !(@.candidate_hash like_regex "^[0-9a-f]{64}$")
+                    || !(exists(@.persisted_hash)) || @.persisted_hash.type() != "string"
+                    || !(@.persisted_hash like_regex "^[0-9a-f]{64}$")
+                    || !(exists(@.state)) || @.state.type() != "string"
+                    || (@.state != "applied" && @.state != "removed_after_apply")
+                    || !(exists(@.at)) || @.at.type() != "string"
+                    || !(@.at like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?[+-][0-9]{2}:[0-9]{2}$")
+                )"""),
+                name="enrich_receipt_digests_only",
+            ),
         ]

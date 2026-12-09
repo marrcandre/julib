@@ -1,7 +1,8 @@
 import time
 
 import httpx
-from django.core.management.base import BaseCommand
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
 
 from library.cover_lookup import lookup_cover
 from library.models import Book, Library
@@ -16,6 +17,8 @@ class Command(BaseCommand):
         parser.add_argument("--delay", type=float, default=1.1)
 
     def handle(self, *args, **options):
+        if settings.SANDBOX_MODE:
+            raise CommandError("O comando enrich_covers está bloqueado no sandbox.")
         library = Library.objects.get(pk=options["library"])
         books = list(
             Book.objects.filter(library=library, cover_url="", cover_id="").order_by("pk")[

@@ -6,6 +6,7 @@ it("surfaces server validation errors without pretending save succeeded", async 
     vi.fn().mockResolvedValue({
       ok: false,
       status: 400,
+      headers: new Headers(),
       json: async () => ({ detail: "Exemplar indisponível" }),
     }),
   );
@@ -35,6 +36,7 @@ it("sends the active route library with API requests", async () => {
 
   const init = fetchMock.mock.calls[0][1] as RequestInit;
   expect(new Headers(init.headers).get("X-Library-ID")).toBe("42");
+  expect(init.credentials).toBe("same-origin");
   window.history.replaceState({}, "", originalPath);
 });
 

@@ -642,7 +642,7 @@ def test_sandbox_preview_report_tracks_execution_and_keeps_book_data_out_of_stdo
     UUID(run["id"])
     assert report["report_schema_version"] == 3
     assert run["commit"]
-    assert run["version"] == "0.7.1"
+    assert run["version"] == "0.8.0"
     assert run["parameters"] == {
         "library": library.pk,
         "limit": 10,

@@ -5,6 +5,16 @@ export type Copy = components["schemas"]["CopyOut"];
 export type Book = components["schemas"]["BookOut"];
 export type Person = components["schemas"]["PersonOut"];
 export type Loan = components["schemas"]["LoanOut"];
+export type EnrichmentField =
+  components["schemas"]["EnrichmentPreviewIn"]["fields"][number];
+export type EnrichmentPreview =
+  components["schemas"]["EnrichmentPreviewOut"] & {
+    retryAfterSeconds?: number;
+  };
+export type EnrichmentApply = components["schemas"]["EnrichmentApplyOut"] & {
+  retryAfterSeconds?: number;
+};
+export type EditionCandidate = components["schemas"]["EditionCandidateOut"];
 export type LibrarySummary = {
   id: number;
   name: string;
@@ -19,9 +29,22 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public status?: number,
+    public retryAfterSeconds?: number,
   ) {
     super(message);
   }
+}
+type ApiRequestOptions = RequestInit & {
+  onResponse?: (response: Response) => void;
+};
+type EditionDiscovery = components["schemas"]["EditionDiscoveryOut"] & {
+  retryAfterSeconds?: number;
+};
+
+function retryAfter(response: Response): number | undefined {
+  const value = response.headers.get("Retry-After") || "";
+  const seconds = /^[0-9]{1,6}$/.test(value) ? Number(value) : undefined;
+  return seconds && seconds > 0 ? seconds : undefined;
 }
 let csrf = "";
 export function setCsrf(token: string) {
@@ -29,8 +52,9 @@ export function setCsrf(token: string) {
 }
 export async function api<T = unknown>(
   path: string,
-  options: RequestInit = {},
+  options: ApiRequestOptions = {},
 ): Promise<T> {
+  const { onResponse, ...requestOptions } = options;
   const headers = new Headers(options.headers);
   const libraryId = /^\/bibliotecas\/(\d+)(?:\/|$)/.exec(
     window.location.pathname,
@@ -50,16 +74,18 @@ export async function api<T = unknown>(
   let response: Response;
   try {
     response = await fetch("/api/v1" + path, {
-      ...options,
+      ...requestOptions,
       headers,
       credentials: "same-origin",
       cache: "no-store",
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
     throw new ApiError(
       "Não foi possível confirmar o resultado. Reconecte e tente novamente; uma gravação pode ter sido concluída.",
     );
   }
+  onResponse?.(response);
   const data = await response
     .json()
     .catch(() => ({ detail: "Resposta inesperada do servidor." }));
@@ -71,12 +97,86 @@ export async function api<T = unknown>(
         ? data.detail
         : "Confira os campos informados e tente novamente.",
       response.status,
+      retryAfter(response),
     );
   }
   return data as T;
 }
 export const post = <T = unknown>(path: string, body: unknown = {}) =>
   api<T>(path, { method: "POST", body: JSON.stringify(body) });
+export const discoverBookEditions = async (
+  bookId: number,
+  signal?: AbortSignal,
+) => {
+  let retryAfterSeconds: number | undefined;
+  const result = await api<components["schemas"]["EditionDiscoveryOut"]>(
+    `/books/${bookId}/enrichment/editions`,
+    {
+      method: "POST",
+      body: "{}",
+      signal,
+      onResponse: (response) => {
+        retryAfterSeconds = retryAfter(response);
+      },
+    },
+  );
+  return {
+    ...result,
+    ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+  } as EditionDiscovery;
+};
+export const previewBookEnrichment = async (
+  bookId: number,
+  fields: EnrichmentField[],
+  editionRef?: string,
+  signal?: AbortSignal,
+) => {
+  let retryAfterSeconds: number | undefined;
+  const result = await api<components["schemas"]["EnrichmentPreviewOut"]>(
+    `/books/${bookId}/enrichment/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        fields,
+        ...(editionRef ? { edition_ref: editionRef } : {}),
+      }),
+      signal,
+      onResponse: (response) => {
+        retryAfterSeconds = retryAfter(response);
+      },
+    },
+  );
+  return {
+    ...result,
+    ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+  } as EnrichmentPreview;
+};
+export const applyBookEnrichment = async (
+  bookId: number,
+  previewToken: string,
+  selectedFields: EnrichmentField[],
+  signal?: AbortSignal,
+) => {
+  let retryAfterSeconds: number | undefined;
+  const result = await api<components["schemas"]["EnrichmentApplyOut"]>(
+    `/books/${bookId}/enrichment/apply`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        preview_token: previewToken,
+        selected_fields: selectedFields,
+      }),
+      signal,
+      onResponse: (response) => {
+        retryAfterSeconds = retryAfter(response);
+      },
+    },
+  );
+  return {
+    ...result,
+    ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+  } as EnrichmentApply;
+};
 export function locationLabel(
   locations: Location[],
   id: number | null,

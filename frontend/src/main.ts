@@ -7,6 +7,7 @@ import { definePreset } from "@primeuix/themes";
 import App from "./App.vue";
 const Books = () => import("./pages/Books.vue");
 const BookDetails = () => import("./pages/BookDetails.vue");
+const EnrichBooks = () => import("./pages/EnrichBooks.vue");
 const Loans = () => import("./pages/Loans.vue");
 const Locations = () => import("./pages/Locations.vue");
 const ImportBooks = () => import("./pages/ImportBooks.vue");
@@ -15,7 +16,8 @@ const PublicCatalog = () => import("./pages/PublicCatalog.vue");
 const Settings = () => import("./pages/Settings.vue");
 const LibraryMembers = () => import("./pages/LibraryMembers.vue");
 const InviteAccept = () => import("./pages/InviteAccept.vue");
-const LibraryCreationInvites = () => import("./pages/LibraryCreationInvites.vue");
+const LibraryCreationInvites = () =>
+  import("./pages/LibraryCreationInvites.vue");
 const LibraryCreationAccept = () => import("./pages/LibraryCreationAccept.vue");
 import "@fontsource/inter/400.css";
 import "@fontsource/inter/500.css";
@@ -42,6 +44,7 @@ const router = createRouter({
     },
     { path: "/bibliotecas/:libraryId/livros", component: Books },
     { path: "/bibliotecas/:libraryId/livros/:id", component: BookDetails },
+    { path: "/bibliotecas/:libraryId/enriquecer", component: EnrichBooks },
     { path: "/bibliotecas/:libraryId/emprestimos", component: Loans },
     { path: "/bibliotecas/:libraryId/locais", component: Locations },
     { path: "/bibliotecas/:libraryId/importar", component: ImportBooks },
@@ -52,6 +55,7 @@ const router = createRouter({
     { path: "/administracao/convites", component: LibraryCreationInvites },
     { path: "/livros", component: Books },
     { path: "/livros/:id", component: BookDetails },
+    { path: "/enriquecer", component: EnrichBooks },
     { path: "/emprestimos", component: Loans },
     { path: "/locais", component: Locations },
     { path: "/importar", component: ImportBooks },

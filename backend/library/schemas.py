@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from ninja import Schema
@@ -11,6 +11,79 @@ from .metadata import (
     SUBJECTS_MAX_ITEMS,
     SUBTITLE_MAX_LENGTH,
 )
+
+EnrichmentField = Literal[
+    "title",
+    "subtitle",
+    "authors",
+    "publisher",
+    "year",
+    "language",
+    "edition",
+    "page_count",
+    "description",
+    "subjects",
+    "cover_url",
+]
+
+
+class EnrichmentCatalogOut(Schema):
+    items: list[dict[str, Any]]
+    total: int
+    incomplete: int
+    counts: dict[str, int]
+    page: int
+    page_size: int
+
+
+class EnrichmentRateLimitedOut(Schema):
+    detail: str
+
+
+class EditionDiscoveryIn(Schema):
+    pass
+
+
+class EditionCandidateOut(Schema):
+    record_type: Literal["edition"]
+    source: str
+    source_id: str
+    attributes: dict[str, Any]
+    edition_ref: str = Field(max_length=128 * 1024)
+
+
+class EditionDiscoveryOut(Schema):
+    items: list[EditionCandidateOut]
+    provider_limits: list[dict[str, Any]] = Field(default_factory=list)
+    usage_summary: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EnrichmentPreviewIn(Schema):
+    fields: list[EnrichmentField] = Field(min_length=1, max_length=11)
+    edition_ref: str | None = Field(default=None, max_length=128 * 1024)
+
+
+class EnrichmentPreviewOut(Schema):
+    preview_token: str = Field(max_length=128 * 1024)
+    expires_at: datetime
+    per_field: dict[str, dict[str, Any]]
+    provider_limits: list[dict[str, Any]] = Field(default_factory=list)
+    usage_summary: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EnrichmentApplyIn(Schema):
+    preview_token: str = Field(max_length=128 * 1024)
+    selected_fields: list[EnrichmentField] = Field(max_length=11)
+
+
+class EnrichmentApplyOut(Schema):
+    applied: list[str]
+    preserved: list[str]
+    conflicts: list[str]
+    cover_status: str
+    provider_limits: list[dict[str, Any]] = Field(default_factory=list)
+    usage_summary: list[dict[str, Any]] = Field(default_factory=list)
+    book: dict[str, Any]
 
 
 class ProvenanceEntry(Schema):

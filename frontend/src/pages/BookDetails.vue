@@ -15,6 +15,7 @@ import { useToast } from "primevue/usetoast";
 import BookSources from "../components/BookSources.vue";
 import BookEditor from "../components/BookEditor.vue";
 import BookEditActions from "../components/BookEditActions.vue";
+import BookEnrichmentPreview from "../components/BookEnrichmentPreview.vue";
 import SourceAttribution from "../components/SourceAttribution.vue";
 import {
   api,
@@ -344,6 +345,23 @@ const facts = computed(() =>
       ]
     : [],
 );
+const enrichmentFields = [
+  "title",
+  "subtitle",
+  "authors",
+  "publisher",
+  "year",
+  "language",
+  "edition",
+  "page_count",
+  "description",
+  "subjects",
+  "cover_url",
+] as const;
+function updateEnrichedBook(value: Book | Record<string, unknown>) {
+  if (!book.value || value.id !== book.value.id) return;
+  book.value = { ...book.value, ...value } as Book;
+}
 </script>
 <template>
   <div class="book-detail-page">
@@ -360,7 +378,12 @@ const facts = computed(() =>
           @cancel="cancelEdit"
         />
         <template v-else
-          ><Button
+          ><BookEnrichmentPreview
+            v-if="book"
+            :book-id="book.id"
+            :isbn="book.isbn"
+            :fields="[...enrichmentFields]"
+            @applied="updateEnrichedBook" /><Button
             label="Editar livro"
             icon="pi pi-pencil"
             class="primary"
