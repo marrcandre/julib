@@ -414,4 +414,32 @@ A avaliação manual em `julib_sandbox` foi concluída e aprovada pelo responsá
 
 Auditorias de dependências em 09/12/2026: `npm audit --omit=dev` encontrou zero vulnerabilidades; a auditoria completa reportou 11 vulnerabilidades apenas no grafo de desenvolvimento (8 moderadas, 1 alta, 2 críticas), com atualização major do Vitest indicada. O trabalho de atualização está no backlog. `uv audit --locked` e `uv audit --locked --no-dev` não encontraram vulnerabilidades conhecidas. CI e Deploy continuam `disabled_manually`, e `DEPLOY_ENABLED=false`.
 
-Este é o candidato `v0.8.0`; a publicação em produção ainda não deve ser considerada concluída. Antes de migration ou deploy, seguir os procedimentos de backup, integridade, restore descartável e configuração de roles descritos nesta documentação. Publicar backend após a migration e configuração restrita de grants, confirmar readiness, então publicar o frontend do mesmo SHA. Não habilitar Actions nem executar enriquecimento em dados de produção.
+Na preparação registrada em 09/12/2026, este era o candidato `v0.8.0`; a publicação efetiva e suas evidências constam na seção seguinte. Não habilitar Actions nem executar enriquecimento em dados de produção.
+
+## Publicação da v0.8.0 — 09/12/2026
+
+A publicação foi autorizada excepcionalmente pelo responsável do projeto sem um novo backup pré-publicação. A exceção se fundamentou na migration `0020_enrichment_controls_and_apply_receipts`, revisada como exclusivamente aditiva. O último backup verificado, descriptografado e restaurado em PostgreSQL 17.11 descartável continua sendo o de 19/11/2026. Há risco residual de perda de dados modificados desde essa data caso seja necessária uma recuperação; as verificações abaixo não substituem um backup recuperável. Esta exceção não altera permanentemente a política de backup do Julib.
+
+### Verificações compensatórias e migration
+
+O Supabase `julib` (`kzdirwuopppjjnoxyavr`) estava ativo em PostgreSQL 17.11. Antes da migration, a tabela `django_migrations` registrava `library.0019_book_bibliographic_metadata` como última migration (19 migrations da aplicação). O plano Django apontou somente `library.0020_enrichment_controls_and_apply_receipts` pendente. O SQL de `sqlmigrate` foi inspecionado e mostrou `BEGIN`/`COMMIT`, criação de `library_enrichmentapplyreceipt` e `library_enrichmentcontrolstate`, seus índices e constraints, RLS e revogações de grants nesses objetos. Não havia `DROP`, backfill, transformação nem alteração estrutural de tabelas existentes. A transação terminou com sucesso.
+
+Antes e depois, as consultas somente de leitura registraram os mesmos totais: 380 livros, 1 autor, 5 bibliotecas, 4 usuários, 8 memberships, 380 exemplares, 1 empréstimo, 0 tags, 19 locais, 89 registros, 2 recibos de importação e 455 linhas de importação. Fingerprints determinísticos MD5 dos registros ordenados por ID também coincidiram: livros `69c169736451030cc9ad0a7e82c97200`; autores `1726dea2e053e433d64e37aaa57b0e03`. Como usuários podem alterar os dados concorrentemente, igualdade de contagens e fingerprints só descreve as tabelas verificadas e o intervalo observado.
+
+Antes, todas as tabelas preexistentes do schema `public` tinham RLS habilitado; `julib_app` tinha os grants DML necessários e não havia grants de tabelas para `anon`, `authenticated` ou `PUBLIC`. Depois, `library.0020_enrichment_controls_and_apply_receipts` constava como migration 20; as contagens e fingerprints acima permaneceram iguais. As duas tabelas novas têm RLS habilitado, policy `julib_backend_access` somente para `julib_app`, grants DML para `julib_app` e nenhum grant para `anon`, `authenticated` ou `PUBLIC`. Os índices e as constraints apareceram validados. A consulta encontrou também `SELECT` para `julib_backup` e grants administrativos de `service_role`/`postgres`, sem acesso das roles públicas. As 33 policies das tabelas preexistentes foram preservadas: a migration e `secure_database` restrito tocaram somente as duas tabelas novas. Nenhuma configuração global de segurança foi executada.
+
+A migração usou `MIGRATION_DATABASE_URL`; depois foi executado `secure_database --role julib_app --tables library_enrichmentcontrolstate,library_enrichmentapplyreceipt`. Nenhum valor de credencial foi registrado. A API existente respondia readiness antes da migration; a alteração aditiva manteve o schema compatível durante a publicação.
+
+### Deploy e release
+
+O commit integrado pelo PR [#37](https://github.com/marrcandre/julib/pull/37), `5d8c6c3632859e7f5ca247c3b807313e9a862c3c`, foi publicado nos dois projetos Vercel com CLI 65.11.0:
+
+- Backend: deployment `dpl_AUxKJhNAXbpx6kV4gX96gm7bDvVD`, READY, produção em `https://julib-api.vercel.app`.
+- Frontend: deployment `dpl_At69yDce4orn6wznVL9j5wMzqo4j`, READY, produção em `https://julib.vercel.app`.
+- Validação somente de leitura: página inicial do frontend respondeu HTTP 200; `/api/v1/health/ready` respondeu `{"status":"ok"}` pelo domínio do backend e pelo rewrite do frontend.
+- Os deployments anteriores continuaram READY e disponíveis para rollback: backend `dpl_4gRxryo5Q43QXGPMw9AFXhchaqWW` e frontend `dpl_AZJembP87hCLqVSELimhPRZxDw8z`.
+- `scripts/release.py validate` aprovou o candidato; a tag anotada `v0.8.0` e a [GitHub Release](https://github.com/marrcandre/julib/releases/tag/v0.8.0) apontam para o commit implantado.
+
+Não houve enriquecimento em massa, aplicação de prévias, alteração de livros ou capas no Cloudinary, nem exclusão ou transformação de dados. A consulta de logs de runtime do Hobby cobriu apenas a janela disponível de 30 minutos: mostrou duas rejeições `DisallowedHost` para o hostname efêmero do deployment durante a sondagem direta; as verificações pelo domínio de produção e pelo rewrite passaram. A consulta de requisições do frontend não encontrou respostas HTTP 5xx nesse intervalo. Logs mais antigos não estavam disponíveis nessa retenção.
+
+CI e Deploy continuam `disabled_manually`, e `DEPLOY_ENABLED=false`. A ausência de backup novo continua sendo exceção exclusiva desta publicação. **Tarefa prioritária:** regularizar a conexão dedicada de backup, produzir um novo backup e validar sua recuperação em PostgreSQL descartável antes de qualquer enriquecimento em massa do acervo.
