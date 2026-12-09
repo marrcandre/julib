@@ -11,6 +11,7 @@ Biblioteca pessoal compartilhada, criada por Marco André Mendes em homenagem à
 
 - Cadastro manual, busca Google Books/Open Library, alternativa BrasilAPI/CBL para ISBN e leitura pela câmera.
 - Importação CSV do Goodreads com seleção, reimportação segura e progresso por lote.
+- Enriquecimento bibliográfico de livros existentes com prévia de candidatos e aplicação seletiva por campo.
 - Cópias idênticas com número interno, aquisição e localização próprios.
 - Localizações hierárquicas e mudanças em lote; tags e filtros.
 - Pessoas, empréstimos, devoluções, atrasos e baixa por perda/venda/doação.
@@ -107,6 +108,10 @@ Localização e data de aquisição são editadas no exemplar, separadamente da 
 Buscas por título combinam candidatos da Open Library e Google Books e mostram ISBN, editora, ano, idioma e edição disponíveis para conferência. Os detalhes bibliográficos vêm de edições específicas; candidatos sem ISBN continuam disponíveis para preenchimento manual. A consulta e o complemento por ISBN priorizam CBL → Open Library → Mercado Editorial → Google Books para ISBNs brasileiros e Open Library → Google Books → CBL → Mercado Editorial para ISBNs internacionais ou de origem desconhecida. Campos existentes são preservados, com fallback independente por campo. A Open Library também fornece idioma e nome da edição quando disponíveis. Erro ou resposta inválida de uma fonte permite tentar a próxima, dentro dos limites de tempo e de consultas. A procura legada de capas prioriza Open Library e usa Google como alternativa.
 
 Créditos opcionais dos provedores não aparecem no catálogo. A origem dos dados permanece registrada internamente. Quando conteúdo Google é usado, sua atribuição obrigatória é mantida e identificada como **Dados bibliográficos** ou **Capa**. Uma foto enviada ao Cloudinary não recebe o crédito da capa anterior; trocar a foto não altera a procedência dos dados bibliográficos. A avaliação de fontes está em `docs/reviews/2026-11-06-fontes-api-creditos.md`.
+
+### Enriquecimento bibliográfico
+
+A entrega local v0.8.0 oferece prévias e aplicação seletiva pela interface, individualmente ou em lotes sequenciais de até dez livros. O usuário revisa os candidatos por campo e edição; valores existentes e alterações concorrentes são preservados. A capa usa uma URL validada do provedor e depende de sua disponibilidade futura. O sandbox local é identificado visualmente como **SANDBOX LOCAL**, usa exclusivamente `julib_sandbox` e bloqueia escritas no Cloudinary. `make enrich-sandbox` gera apenas prévias e relatórios privados CSV/JSON; `enrich_books --apply` continua bloqueado no sandbox. Consulte [operação local do sandbox](docs/operations.md#sandbox-local-de-enriquecimento-bibliográfico) para iniciar e interromper os serviços. A entrega v0.8.0 permanece sem integração/publicação até concluir a avaliação manual.
 
 ### Identidade da biblioteca
 

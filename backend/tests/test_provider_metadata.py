@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 import httpx
+import pytest
 from django.core.cache import cache
 
 from library import providers
@@ -28,6 +31,29 @@ def _candidate(source: str, source_id: str, **fields):
         if value not in (None, "", [])
     }
     return {**fields, "source": source, "source_id": source_id, "provenance": provenance}
+
+
+def test_enrich_book_limits_provider_resolution_to_requested_fields(monkeypatch):
+    isbn = "9780261102217"
+    calls = []
+
+    def openlibrary(lookup, value):
+        calls.append("openlibrary")
+        return _candidate(
+            "openlibrary", "/books/OL1M", publisher="Edition Press", title="Other title"
+        )
+
+    monkeypatch.setattr(providers, "openlibrary", openlibrary)
+    monkeypatch.setattr(providers, "google", lambda *args: calls.append("google") or [])
+    monkeypatch.setattr(providers, "brazil", lambda *args: calls.append("brazil") or {})
+
+    result = providers.enrich_book(
+        {"isbn": isbn}, lookup=SimpleNamespace(), requested_fields=("publisher",)
+    )
+
+    assert result["publisher"] == "Edition Press"
+    assert result.get("title", "") == ""
+    assert calls == ["openlibrary"]
 
 
 def test_isbn_ranges_select_national_international_and_unknown_priorities():
@@ -523,3 +549,87 @@ def test_field_attempt_report_contains_candidate_values_and_optimization(monkeyp
     )
     assert subtitle_attempt["outcome"] == "invalid_value"
     assert subtitle_attempt["candidate_validation"] == "invalid"
+
+
+def test_sandbox_blocks_google_json_images_and_cached_redirects(settings, monkeypatch):
+    settings.SANDBOX_MODE = True
+    monkeypatch.setenv("GOOGLE_BOOKS_API_KEY", "present-but-unused")
+    lookup = providers.Lookup()
+    calls = []
+
+    def cached(key):
+        calls.append(key)
+        return "https://books.google.com/books/content?id=cover"
+
+    monkeypatch.setattr(providers.cache, "get", cached)
+    monkeypatch.setattr(providers, "bounded_get", lambda *a, **kw: pytest.fail("Google no sandbox"))
+    assert lookup.json("https://www.googleapis.com/books/v1/volumes", {}) == {}
+    for host in ("books.google.com", "storage.googleapis.com", "books.googleusercontent.com"):
+        assert lookup.image(f"https://{host}/cover.jpg") == ""
+    assert calls == []
+    assert not lookup.google_books_api_key_used
+    assert lookup.image("https://covers.openlibrary.org/b/id/42-M.jpg") == ""
+    assert len(calls) == 1
+
+
+def test_sandbox_suppresses_google_redirect_before_transport(monkeypatch):
+    calls = []
+
+    def redirect(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(
+            302,
+            headers={"location": "https://books.google.com/cover"},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(providers, "bounded_get", redirect)
+    lookup = providers.Lookup(sandbox_mode=True)
+    assert lookup.image("https://covers.openlibrary.org/b/id/42-M.jpg") == ""
+    assert len(calls) == 1
+    assert lookup.request_metrics["google"]["suppressed_requests"] == 1
+
+
+def test_enrichment_can_return_raw_cover_for_the_strict_preview_validator(monkeypatch):
+    monkeypatch.setattr(
+        providers,
+        "brazil",
+        lambda lookup, isbn, source: (
+            providers.candidate(
+                {"cover_url": "https://covers.openlibrary.org/b/id/42-L.jpg"},
+                "brasilapi",
+                isbn,
+                origin=source,
+            )
+            if source == "cbl"
+            else {}
+        ),
+    )
+
+    lookup = providers.Lookup()
+    monkeypatch.setattr(
+        lookup,
+        "image",
+        lambda *_: pytest.fail("new preview must not use the legacy image cache/fetch"),
+    )
+
+    result = providers.enrich_book(
+        {
+            "isbn": "9788535914849",
+            "title": "Title",
+            "authors": ["Author"],
+            "publisher": "Publisher",
+            "year": "2020",
+            "language": "pt",
+            "edition": "1",
+            "page_count": 100,
+            "subtitle": "Subtitle",
+            "description": "Description",
+            "subjects": ["Subject"],
+        },
+        lookup,
+        requested_fields=("cover_url",),
+        validate_cover=False,
+    )
+
+    assert result["cover_url"] == "https://covers.openlibrary.org/b/id/42-L.jpg"

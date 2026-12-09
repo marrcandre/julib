@@ -460,3 +460,472 @@ def test_cover_search_http_429_without_returned_url_is_not_reported_not_found(mo
     assert cbl_cover_attempt["outcome"] == "http_429"
     assert cbl_cover_attempt["candidate_value"] is None
     assert cbl_cover_attempt["selected"] is False
+
+
+@pytest.mark.django_db
+def test_http_budget_counts_cache_misses_and_every_image_redirect(settings, monkeypatch):
+    from library.enrichment_controls import EnrichmentControls
+    from library.models import EnrichmentControlState
+
+    settings.ENRICHMENT_HTTP_DAILY_BUDGETS = {"openlibrary.org": 1}
+    calls = []
+
+    def respond(url, **kwargs):
+        calls.append(url)
+        if "covers.openlibrary" in url:
+            return httpx.Response(
+                302,
+                headers={"location": "https://ia800100.us.archive.org/download/book.jpg"},
+                request=httpx.Request("GET", url),
+            )
+        if "archive.org" in url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "image/jpeg"},
+                content=b"x" * 100,
+                request=httpx.Request("GET", url),
+            )
+        return httpx.Response(200, json={"title": "Obra"}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", respond)
+    first = providers.Lookup(controls=EnrichmentControls())
+    second = providers.Lookup(controls=EnrichmentControls())
+    url = "https://openlibrary.org/search.json"
+    assert first.json(url, {"q": "A"}) == {"title": "Obra"}
+    assert second.json(url, {"q": "A"}) == {"title": "Obra"}
+    assert second.json(url, {"q": "B"}) == {}
+    assert second.request_events[-1]["reason"] == "budget"
+    assert second.image("https://covers.openlibrary.org/b/id/1-L.jpg").endswith("/book.jpg")
+    assert len(calls) == 3
+    assert dict(
+        EnrichmentControlState.objects.filter(key__startswith="provider:").values_list(
+            "key", "requests"
+        )
+    ) == {
+        "provider:openlibrary.org": 1,
+        "provider:covers.openlibrary.org": 1,
+        "provider:ia800100.us.archive.org": 1,
+    }
+
+
+@pytest.mark.django_db
+def test_search_handlers_share_429_without_pacing_and_preserve_fallback(monkeypatch):
+    from library import api, schemas
+    from library.models import EnrichmentControlState
+
+    calls = []
+    monkeypatch.setattr(api, "require_library", lambda request: object())
+
+    def respond(url, **kwargs):
+        host = httpx.URL(url).host
+        calls.append(host)
+        if host == "openlibrary.org":
+            return httpx.Response(
+                429, headers={"Retry-After": "7"}, request=httpx.Request("GET", url)
+            )
+        return httpx.Response(200, json={}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", respond)
+    from django.core.exceptions import ValidationError
+
+    with pytest.raises(ValidationError, match="indisponível"):
+        api.search(None, "Obra")
+    api.enrich_search(None, schemas.BookIn(title="Obra", authors=["Autora"], isbn="9780261102217"))
+    assert calls == [
+        "openlibrary.org",
+        "www.googleapis.com",
+        "www.googleapis.com",
+        "brasilapi.com.br",
+        "brasilapi.com.br",
+    ]
+    row = EnrichmentControlState.objects.get(pk="provider:openlibrary.org")
+    assert row.requests == row.rate_limits == 1
+    assert row.blocked_until >= row.updated_at
+
+
+def test_unavailable_controls_suppress_external_io_and_preserve_cached_data(monkeypatch):
+    from library.enrichment_controls import ControlUnavailable, EnrichmentControls
+
+    def unavailable(*args, **kwargs):
+        raise ControlUnavailable()
+
+    url = "https://openlibrary.org/search.json"
+    monkeypatch.setattr(
+        providers,
+        "bounded_get",
+        lambda url, **kwargs: httpx.Response(
+            200, json={"title": "Em cache"}, request=httpx.Request("GET", url)
+        ),
+    )
+    providers.Lookup().json(url, {"q": "A"})
+    monkeypatch.setattr(EnrichmentControls, "reserve_http", unavailable)
+    monkeypatch.setattr(providers, "bounded_get", lambda *a, **kw: pytest.fail("I/O sem reserva"))
+    lookup = providers.Lookup(controls=EnrichmentControls(), paced=True)
+    assert lookup.json(url, {"q": "A"}) == {"title": "Em cache"}
+    assert lookup.json(url, {"q": "B"}) == {}
+    assert lookup.control_unavailable
+    assert lookup.request_events[-1]["reason"] == "enrichment_controls_unavailable"
+
+
+@pytest.mark.django_db
+def test_shared_pacing_uses_deadline_and_never_sleeps_on_unpaced_calls(monkeypatch):
+    from datetime import UTC, datetime
+
+    from library.enrichment_controls import EnrichmentControls
+
+    clock = FakeTime()
+    store = EnrichmentControls(clock=lambda: datetime.fromtimestamp(clock.wall(), UTC))
+    url = "https://openlibrary.org/search.json"
+    calls = []
+
+    def respond(url, **kwargs):
+        calls.append(clock.now)
+        return httpx.Response(200, json={}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", respond)
+    normal = providers.Lookup(controls=store, clock=clock.monotonic, sleep=clock.sleep)
+    paced = providers.Lookup(controls=store, paced=True, clock=clock.monotonic, sleep=clock.sleep)
+    normal.json(url, {})
+    normal.json(url, {})
+    paced.json(url, {})
+    paced.deadline = 1.5
+    paced.json(url, {})
+    assert calls == [0.0, 0.0, 1.0]
+    assert clock.sleeps == [1.0]
+    assert paced.deadline == 1.5
+    assert paced.request_events[-1]["reason"] == "pacing"
+
+
+@pytest.mark.django_db
+def test_repeated_invalid_json_opens_shared_circuit_across_lookups(monkeypatch):
+    from library.enrichment_controls import EnrichmentControls
+
+    calls = []
+
+    def malformed(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(200, content=b"invalid", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", malformed)
+    for _ in range(4):
+        lookup = providers.Lookup(controls=EnrichmentControls())
+        assert lookup.json("https://openlibrary.org/api/books", {}) == {}
+    assert len(calls) == 3
+    assert lookup.request_events[-1]["reason"] == "circuit"
+
+
+def test_local_limiter_does_not_extend_book_deadline(monkeypatch):
+    clock = FakeTime()
+    limiter = HostRateLimiter(clock=clock.monotonic, sleep=clock.sleep, wall_clock=clock.wall)
+    lookup = providers.Lookup(rate_limiter=limiter, clock=clock.monotonic)
+    calls = []
+
+    def rate_limited(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(429, headers={"Retry-After": "20"}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", rate_limited)
+    lookup.json("https://openlibrary.org/api/books", {})
+    lookup.json("https://openlibrary.org/api/books", {})
+    assert len(calls) == 1
+    assert clock.sleeps == []
+    assert lookup.deadline == 18
+
+
+@pytest.mark.django_db
+def test_shared_http_date_and_usage_are_scoped_to_host_and_operation(monkeypatch):
+    from datetime import UTC, datetime
+
+    from library.enrichment_controls import EnrichmentControls
+
+    clock = FakeTime()
+    controls = EnrichmentControls(clock=lambda: datetime.fromtimestamp(clock.wall(), UTC))
+    lookup = providers.Lookup(controls=controls, wall_clock=clock.wall)
+    other = providers.Lookup(controls=controls)
+    url = "https://brasilapi.com.br/api/isbn/v1/9788535914849"
+
+    def limited(url, **kwargs):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "Thu, 01 Jan 1970 00:16:47 GMT"},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(providers, "bounded_get", limited)
+
+    lookup.json(url, {"providers": "cbl"})
+    other.json(url, {"providers": "mercado-editorial"})
+    assert other.request_events[-1]["retry_after_seconds"] == 7
+    assert lookup.usage_summary == [
+        {
+            "provider": "cbl",
+            "host": "brasilapi.com.br",
+            "http_requests": 1,
+            "http_429": 1,
+            "suppressed_requests": 0,
+            "wait_seconds": 0.0,
+        }
+    ]
+    assert other.usage_summary == [
+        {
+            "provider": "mercado-editorial",
+            "host": "brasilapi.com.br",
+            "http_requests": 0,
+            "http_429": 0,
+            "suppressed_requests": 1,
+            "wait_seconds": 0.0,
+        }
+    ]
+
+
+def test_store_failure_after_dispatch_suppresses_later_uncached_requests(monkeypatch):
+    from library.enrichment_controls import ControlUnavailable, EnrichmentControls
+
+    def unavailable(*args, **kwargs):
+        raise ControlUnavailable()
+
+    calls = []
+
+    def respond(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(200, json={}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(EnrichmentControls, "reserve_http", lambda *args, **kwargs: True)
+    monkeypatch.setattr(EnrichmentControls, "record_response", unavailable)
+    monkeypatch.setattr(providers, "bounded_get", respond)
+    lookup = providers.Lookup(controls=EnrichmentControls())
+    for _ in range(2):
+        lookup.json("https://openlibrary.org/search.json", {})
+    assert len(calls) == 1
+    assert lookup.control_unavailable
+    assert lookup.failures >= 1
+
+
+@pytest.mark.django_db
+def test_command_debits_provider_budget_before_search(monkeypatch):
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    from library.models import Book, EnrichmentControlState, Library
+
+    library = Library.objects.create(name="Fixture")
+    Book.objects.create(library=library, title="Obra", isbn="9788535914849", authors=["Autora"])
+    calls = []
+
+    def respond(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", respond)
+    call_command("enrich_books", library=library.pk, delay=0, stdout=StringIO())
+    assert calls
+    assert sum(
+        EnrichmentControlState.objects.filter(key__startswith="provider:").values_list(
+            "requests", flat=True
+        )
+    ) == len(calls)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_contended_reservation_returns_within_lookup_deadline(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from uuid import uuid4
+
+    from django.db import connections, transaction
+
+    from library.enrichment_controls import EnrichmentControls
+    from library.models import EnrichmentControlState
+
+    host = "openlibrary.org"
+    initial = EnrichmentControls()
+    nonce = uuid4()
+    initial.reserve_http(nonce, 1, host, paced=False)
+    initial.record_response(nonce, 1, host, 200)
+    entered = Event()
+
+    def worker():
+        try:
+            lookup = providers.Lookup.shared()
+            # The caller has already consumed most of its 18-second deadline.
+            lookup.deadline -= 17.9
+            entered.set()
+            lookup.json("https://openlibrary.org/search.json", {})
+            return lookup
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(
+        providers, "bounded_get", lambda *a, **kw: pytest.fail("request after deadline")
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with transaction.atomic():
+            EnrichmentControlState.objects.select_for_update().get(key=f"provider:{host}")
+            result = pool.submit(worker)
+            assert entered.wait(2)
+            # Crucially, the worker must finish while this lock is still held.
+            lookup = result.result(timeout=2)
+    assert lookup.usage_summary[0]["http_requests"] == 0
+    assert EnrichmentControlState.objects.get(key=f"provider:{host}").requests == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_contended_response_recording_returns_within_lookup_deadline(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from django.db import connections, transaction
+
+    from library.models import EnrichmentControlState
+
+    dispatched, locked = Event(), Event()
+    url = "https://openlibrary.org/search.json"
+
+    def worker():
+        try:
+            lookup = providers.Lookup.shared()
+            lookup.deadline -= 17.5
+            lookup.json(url, {})
+            return lookup
+        finally:
+            connections.close_all()
+
+    def respond(url, **kwargs):
+        dispatched.set()
+        assert locked.wait(2)
+        return httpx.Response(429, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", respond)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(worker)
+        assert dispatched.wait(2)
+        with transaction.atomic():
+            EnrichmentControlState.objects.select_for_update().get(key="provider:openlibrary.org")
+            locked.set()
+            lookup = result.result(timeout=2)
+    assert lookup.control_unavailable
+    assert lookup.usage_summary[0]["http_requests"] == 1
+    assert EnrichmentControlState.objects.get(key="provider:openlibrary.org").requests == 1
+
+
+@pytest.mark.parametrize("value", ["-2", "+3", "1.5", "1e8", "1 Jan 1970 00:16:42"])
+def test_malformed_retry_after_uses_configured_fallback(value):
+    clock = FakeTime()
+    limiter = HostRateLimiter(fallback_429_cooldown=9, clock=clock.monotonic, sleep=clock.sleep)
+    limiter.observe_response("openlibrary.org", 429, {"Retry-After": value})
+    assert limiter.events[-1]["retry_after_valid"] is False
+    assert limiter.before_request("openlibrary.org")
+    assert clock.sleeps == [9]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sandbox_command_stops_when_enabled_providers_are_suspended(
+    tmp_path, monkeypatch, settings
+):
+    import json
+    from io import StringIO
+    from unittest.mock import Mock
+
+    from django.core.management import call_command
+
+    from library.management.commands import enrich_books
+    from library.models import Book, Library
+
+    library = Library.objects.create(name="Fixture")
+    books = [
+        Book.objects.create(library=library, title="Obra", isbn=isbn, authors=["Autora"])
+        for isbn in ["9780261102217", "9788535914849"]
+    ]
+    settings.SANDBOX_MODE = True
+    monkeypatch.setattr(enrich_books, "validate_sandbox_connection", lambda: None)
+    sleep = Mock()
+    monkeypatch.setattr(enrich_books.time, "sleep", sleep)
+    hosts = []
+
+    def limited(url, **kwargs):
+        hosts.append(httpx.URL(url).host)
+        return httpx.Response(429, headers={"Retry-After": "61"}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(providers, "bounded_get", limited)
+    path = tmp_path / "report.json"
+    call_command(
+        "enrich_books",
+        library=library.pk,
+        book_ids=",".join(str(book.pk) for book in books),
+        delay=1,
+        report_format="json",
+        report_file=str(path),
+        stdout=StringIO(),
+    )
+    run = json.loads(path.read_text())["run"]
+    assert set(hosts) == {"openlibrary.org", "brasilapi.com.br"}
+    assert run["state"] == "interrupted"
+    assert run["stop_reason"] == "all_provider_hosts_suspended"
+    assert run["started_book_ids"] == run["completed_book_ids"] == [books[0].pk]
+    assert run["not_started_book_ids"] == [books[1].pk]
+    assert run["search_completed_book_ids"] == []
+    sleep.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("blocked", ["budget", "circuit"])
+@pytest.mark.parametrize("query", ["Obra", "9780261102217"])
+def test_search_endpoint_reports_all_providers_blocked(
+    client, member, settings, monkeypatch, blocked, query
+):
+    from uuid import uuid4
+
+    from library.enrichment_controls import EnrichmentControls
+    from library.models import Library, Membership
+
+    Membership.objects.create(library=Library.objects.create(name="Fixture"), user=member)
+    hosts = ["openlibrary.org", "www.googleapis.com", "brasilapi.com.br"]
+    if blocked == "budget":
+        settings.ENRICHMENT_HTTP_DAILY_BUDGETS = dict.fromkeys(hosts, 0)
+    else:
+        store = EnrichmentControls()
+        for host in hosts:
+            nonce = uuid4()
+            store.reserve_http(nonce, 1, host, paced=False)
+            store.record_response(nonce, 1, host, 429, retry_after=30)
+    monkeypatch.setattr(providers, "bounded_get", lambda *a, **kw: pytest.fail("HTTP sem reserva"))
+    response = client.get("/api/v1/search", {"q": query})
+    assert response.status_code == 400
+    assert "indisponível" in response.json()["detail"]
+
+
+@pytest.mark.django_db
+def test_search_endpoint_keeps_partial_and_cached_results_with_exhausted_budgets(
+    client, member, settings, monkeypatch
+):
+    from library.models import Library, Membership
+
+    Membership.objects.create(library=Library.objects.create(name="Fixture"), user=member)
+    settings.ENRICHMENT_HTTP_DAILY_BUDGETS = {"openlibrary.org": 1, "www.googleapis.com": 0}
+    calls = []
+
+    def respond(url, **kwargs):
+        calls.append(httpx.URL(url).host)
+        return httpx.Response(
+            200,
+            json={"docs": [{"key": "/works/OL1W", "title": "Obra parcial"}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(providers, "bounded_get", respond)
+    for _ in range(2):
+        response = client.get("/api/v1/search", {"q": "Obra"})
+        assert response.status_code == 200
+        assert [book["title"] for book in response.json()] == ["Obra parcial"]
+    assert calls == ["openlibrary.org"]
+
+
+@pytest.mark.django_db
+def test_denied_google_budget_does_not_count_key_as_used(settings, monkeypatch):
+    settings.ENRICHMENT_HTTP_DAILY_BUDGETS = {"www.googleapis.com": 0}
+    monkeypatch.setattr(providers, "bounded_get", lambda *a, **kw: pytest.fail("HTTP sem reserva"))
+    lookup = providers.Lookup.shared()
+    assert lookup.json("https://www.googleapis.com/books/v1/volumes", {"q": "Obra"}) == {}
+    assert lookup.request_events[-1]["reason"] == "budget"
+    assert not lookup.google_books_api_key_used

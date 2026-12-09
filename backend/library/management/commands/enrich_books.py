@@ -17,6 +17,7 @@ from django.db import connection, transaction
 from django.db.models import Q
 
 from library import providers
+from library.enrichment import EnrichmentService
 from library.metadata import (
     DESCRIPTION_MAX_LENGTH,
     SUBTITLE_MAX_LENGTH,
@@ -71,28 +72,7 @@ MISSING_FIELDS_QUERY = (
 
 
 def missing_fields(book: Book) -> set[str]:
-    missing = {
-        field
-        for field in (
-            "title",
-            "publisher",
-            "year",
-            "language",
-            "edition",
-            "subtitle",
-            "description",
-        )
-        if not getattr(book, field).strip()
-    }
-    if not book.authors or book.authors == ["Autoria desconhecida"]:
-        missing.add("authors")
-    if book.page_count is None:
-        missing.add("page_count")
-    if not book.cover_url and not book.cover_id:
-        missing.add("cover_url")
-    if not book.subjects:
-        missing.add("subjects")
-    return missing
+    return set(EnrichmentService.eligibility(book, ENRICHABLE_FIELDS).eligible)
 
 
 def usable_value(field: str, value: Any) -> Any:
@@ -355,6 +335,7 @@ class Command(BaseCommand):
         report_details: list[dict[str, Any]] = []
         selected_ids = [book.pk for book in books]
         processed_ids: list[int] = []
+        stop_reason = None
         shared_limiter = (
             providers.HostRateLimiter(
                 min_interval=options["host_delay"],
@@ -402,16 +383,9 @@ class Command(BaseCommand):
             return str(value)
 
         for index, book in enumerate(books, 1):
-            if (
-                sandbox
-                and shared_limiter
-                and providers.all_provider_hosts_suspended(shared_limiter)
-            ):
-                not_started_ids.extend(book.pk for book in books[index - 1 :])
-                break
             started_ids.append(book.pk)
             eligible_fields = missing_fields(book)
-            lookup = providers.Lookup(rate_limiter=shared_limiter, sandbox_mode=sandbox)
+            lookup = providers.Lookup.shared(rate_limiter=shared_limiter, sandbox_mode=sandbox)
             enriched = providers.enrich_book(candidate_data(book), lookup)
             processed_ids.append(book.pk)
             completed_ids.append(book.pk)
@@ -723,7 +697,10 @@ class Command(BaseCommand):
                     + ", ".join(f"{source} ({count})" for source, count in sorted(failures.items()))
                     + "."
                 )
-            if shared_limiter and providers.all_provider_hosts_suspended(shared_limiter):
+            if shared_limiter and providers.all_provider_hosts_suspended(
+                shared_limiter, sandbox_mode=sandbox
+            ):
+                stop_reason = "all_provider_hosts_suspended"
                 not_started_ids.extend(item.pk for item in books[index:])
                 break
             if options["delay"] > 0 and index < len(books):
@@ -834,11 +811,6 @@ class Command(BaseCommand):
             }
             if sandbox:
                 assert shared_limiter is not None
-                stop_reason = (
-                    "all_provider_hosts_suspended"
-                    if providers.all_provider_hosts_suspended(shared_limiter)
-                    else None
-                )
                 try:
                     commit = subprocess.check_output(
                         ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
@@ -975,7 +947,7 @@ class Command(BaseCommand):
             assert shared_limiter is not None
             self.stdout.write(
                 f"Sandbox: prévia concluída ({len(completed_ids)}/{len(selected_ids)} livros; "
-                f"{field_count} campos candidatos; estado={'interrompido' if providers.all_provider_hosts_suspended(shared_limiter) else 'concluído'})."
+                f"{field_count} campos candidatos; estado={'interrompido' if stop_reason else 'concluído'})."
             )
             if options.get("report_file"):
                 self.stdout.write(f"Relatório: {Path(options['report_file']).resolve()}")

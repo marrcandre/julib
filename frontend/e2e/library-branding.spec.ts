@@ -41,7 +41,9 @@ for (const width of [320, 800, 1280]) {
       "Sua biblioteca, bem organizada",
     );
     await page.locator(".account summary").click();
-    await expect(page.locator(".account-menu")).toContainText(`Julib v${appVersion}`);
+    await expect(page.locator(".account-menu")).toContainText(
+      `Julib v${appVersion}`,
+    );
     await expect(page.locator(".copyright")).toContainText(`v${appVersion}`);
     await expect(page.getByRole("radio", { name: "Claro" })).toBeVisible();
     await expect(page.getByRole("radio", { name: "Escuro" })).toBeVisible();
@@ -77,7 +79,9 @@ for (const width of [320, 800, 1280]) {
         page.getByRole("dialog").getByRole("link", { name: "Painel" }),
       ).toHaveCount(0);
       await expect(
-        page.getByRole("dialog").getByRole("link", { name: "Livros" }),
+        page
+          .getByRole("dialog")
+          .getByRole("link", { name: "Livros", exact: true }),
       ).toBeVisible();
       await page.keyboard.press("Escape");
     }

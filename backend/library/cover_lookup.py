@@ -6,8 +6,10 @@ import unicodedata
 from urllib.parse import urlsplit
 
 import httpx
+from django.conf import settings
 from django.core.exceptions import ValidationError
 
+from .providers import is_google_books_host
 from .services import normalize_isbn
 
 
@@ -17,12 +19,14 @@ def normalized(value: str) -> str:
 
 
 def data(client: httpx.Client, url: str, params: dict[str, str | int]) -> dict:
+    if settings.SANDBOX_MODE and is_google_books_host(urlsplit(url).hostname or ""):
+        return {}
     if url == "https://www.googleapis.com/books/v1/volumes" and os.environ.get(
         "GOOGLE_BOOKS_API_KEY"
     ):
         params = {**params, "key": os.environ["GOOGLE_BOOKS_API_KEY"]}
     try:
-        response = client.get(url, params=params, timeout=8)
+        response = client.get(url, params=params, timeout=8, follow_redirects=False)
         response.raise_for_status()
         result = response.json()
         return result if isinstance(result, dict) else {}
@@ -33,6 +37,8 @@ def data(client: httpx.Client, url: str, params: dict[str, str | int]) -> dict:
 def usable(client: httpx.Client, url: str) -> str:
     url = url.replace("http:", "https:", 1)
     parsed = urlsplit(url)
+    if settings.SANDBOX_MODE and is_google_books_host(parsed.hostname or ""):
+        return ""
     if parsed.scheme != "https" or parsed.hostname not in {
         "books.google.com",
         "books.googleusercontent.com",

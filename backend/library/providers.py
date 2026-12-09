@@ -1,4 +1,4 @@
-"""Book discovery and bounded, exact-edition enrichment without database writes."""
+"""Book discovery and bounded, exact-edition enrichment without book mutations."""
 
 import copy
 import hashlib
@@ -6,21 +6,26 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
+from uuid import UUID, uuid4
 
 import httpx
+from django.conf import settings
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 
 from .book_http import bounded_get
+from .enrichment_controls import ControlLimited, ControlUnavailable, EnrichmentControls
 from .metadata import (
     DESCRIPTION_MAX_LENGTH,
     SUBTITLE_MAX_LENGTH,
     normalize_subjects,
 )
-from .rate_limit import HostRateLimiter
+from .rate_limit import HostRateLimiter, retry_after_seconds
 from .services import normalize_isbn, optional_page_count
 
 HEADERS = {"User-Agent": "Julib/0.1 (personal-library; marcoandre@gmail.com)"}
@@ -57,11 +62,38 @@ IMAGE_HOSTS = {
     "images-na.ssl-images-amazon.com",
     "images-eu.ssl-images-amazon.com",
 }
+ENRICHMENT_IMAGE_HOSTS = IMAGE_HOSTS - {"res.cloudinary.com"}
+MAX_ENRICHMENT_IMAGE_BYTES = 5 * 1024 * 1024
 
 
-def all_provider_hosts_suspended(limiter: HostRateLimiter) -> bool:
-    """Return true only when every unique bibliographic API host is suspended."""
-    return all(limiter.is_suspended(host) for host in set(PROVIDER_API_HOSTS.values()))
+@dataclass(frozen=True)
+class ValidatedImage:
+    url: str
+    content_type: str
+    sha256: str
+    size: int
+
+
+def is_google_books_host(host: str) -> bool:
+    return host.lower().rstrip(".") in {
+        PROVIDER_API_HOSTS["google"],
+        "books.google.com",
+        "books.googleusercontent.com",
+        "storage.googleapis.com",
+    }
+
+
+def archive_image_host(host: str) -> bool:
+    return host == "archive.org" or bool(re.fullmatch(r"ia[0-9]+\.(?:us|eu)\.archive\.org", host))
+
+
+def all_provider_hosts_suspended(limiter: HostRateLimiter, *, sandbox_mode: bool = False) -> bool:
+    """Consider only bibliographic hosts enabled for this run."""
+    return all(
+        limiter.is_suspended(host)
+        for host in set(PROVIDER_API_HOSTS.values())
+        if not (sandbox_mode and is_google_books_host(host))
+    )
 
 
 def normalized_identifier(value: Any) -> str:
@@ -150,16 +182,30 @@ class Lookup:
         rate_limiter: HostRateLimiter | None = None,
         *,
         sandbox_mode: bool = False,
+        controls: EnrichmentControls | None = None,
+        nonce: UUID | None = None,
+        paced: bool = False,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
-        self.deadline = time.monotonic() + 18
+        self._clock = clock or time.monotonic
+        self._sleep = sleep
+        self._wall_clock = wall_clock
+        self.deadline = self._clock() + 18
+        self.controls = controls
+        self.nonce = nonce or uuid4()
+        self.paced = paced
+        self._sequence = 0
+        self.control_unavailable = False
         self.rate_limiter = rate_limiter
-        self.sandbox_mode = sandbox_mode
+        self.sandbox_mode = sandbox_mode or settings.SANDBOX_MODE
         self.failures = 0
         self.providers_queried: list[str] = []
         self.provider_failures: dict[str, int] = {}
         self.provider_outcomes: dict[str, str] = {}
         self.isbn_mismatches: set[str] = set()
-        self.request_metrics: dict[str, dict[str, int | float]] = {}
+        self._host_metrics: dict[tuple[str, str], dict[str, int | float]] = {}
         self.request_events: list[dict[str, Any]] = []
         self.request_sequence: list[str] = []
         self.provider_attempts: list[dict[str, Any]] = []
@@ -168,6 +214,11 @@ class Lookup:
         self.google_books_api_key_used = False
         self.effective_priority: tuple[str, ...] = ()
         self.isbn_classification = "unknown"
+
+    @classmethod
+    def shared(cls, **options):
+        """Use the current database's reservations on every application entry point."""
+        return cls(controls=EnrichmentControls(), **options)
 
     def _provider(self, url: str, params: dict[str, Any]) -> str:
         host = (urlsplit(url).hostname or "").lower()
@@ -187,9 +238,26 @@ class Lookup:
             self.providers_queried.append(name)
         return name
 
-    def _metric(self, provider: str) -> dict[str, int | float]:
-        return self.request_metrics.setdefault(
-            provider,
+    @property
+    def usage_summary(self) -> list[dict[str, Any]]:
+        fields = ("http_requests", "http_429", "suppressed_requests", "wait_seconds")
+        return [
+            {"provider": provider, "host": host, **{key: metric[key] for key in fields}}
+            for (provider, host), metric in self._host_metrics.items()
+        ]
+
+    @property
+    def request_metrics(self) -> dict[str, dict[str, int | float]]:
+        totals: dict[str, dict[str, int | float]] = {}
+        for (provider, _), metric in self._host_metrics.items():
+            total = totals.setdefault(provider, {})
+            for key, value in metric.items():
+                total[key] = total.get(key, 0) + value
+        return totals
+
+    def _metric(self, provider: str, host: str) -> dict[str, int | float]:
+        return self._host_metrics.setdefault(
+            (provider, host),
             {
                 "http_requests": 0,
                 "successful_responses": 0,
@@ -202,6 +270,82 @@ class Lookup:
             },
         )
 
+    def _suppress(self, host: str, provider: str, reason: str, retry_after: int | None = None):
+        self._metric(provider, host)["suppressed_requests"] += 1
+        self.request_events.append(
+            {
+                "provider": provider,
+                "host": host,
+                "outcome": "suppressed",
+                "reason": reason,
+                "retry_after_seconds": retry_after,
+            }
+        )
+
+    def _sandbox_blocked(self, host: str, provider: str) -> bool:
+        if not self.sandbox_mode:
+            return False
+        if is_google_books_host(host):
+            self._suppress(host, provider, "sandbox_google_disabled")
+            return True
+        if host == "res.cloudinary.com":
+            self._suppress(host, provider, "sandbox_cloudinary_disabled")
+            return True
+        return False
+
+    def _reserve(self, host: str, provider: str) -> bool:
+        assert self.controls is not None
+        budget = getattr(settings, "ENRICHMENT_HTTP_DAILY_BUDGETS", {}).get(host)
+        while not self.control_unavailable:
+            try:
+                if self.controls.reserve_http(
+                    self.nonce,
+                    self._sequence,
+                    host,
+                    paced=self.paced,
+                    daily_budget=budget,
+                    remaining=lambda: self.deadline - self._clock(),
+                ):
+                    return True
+                self._suppress(host, provider, "duplicate_request")
+                return False
+            except ControlLimited as limit:
+                if limit.reason != "pacing" or limit.retry_after >= self.deadline - self._clock():
+                    self._suppress(host, provider, limit.reason, limit.retry_after)
+                    return False
+                self._sleep(limit.retry_after)
+                self._metric(provider, host)["wait_seconds"] += limit.retry_after
+                if self._clock() >= self.deadline:
+                    self._suppress(host, provider, "deadline")
+                    return False
+            except ControlUnavailable:
+                self.control_unavailable = True
+        self.failures += 1
+        self._suppress(host, provider, "enrichment_controls_unavailable")
+        return False
+
+    def _observe(
+        self, host: str, response: httpx.Response | None, retry_after: float | None = None
+    ) -> None:
+        if self.rate_limiter:
+            if response is None:
+                self.rate_limiter.observe_failure(host)
+            else:
+                self.rate_limiter.observe_response(host, response.status_code, response.headers)
+        if self.controls:
+            try:
+                self.controls.record_response(
+                    self.nonce,
+                    self._sequence,
+                    host,
+                    response.status_code if response is not None else None,
+                    retry_after=retry_after,
+                    remaining=lambda: self.deadline - self._clock(),
+                )
+            except (ControlLimited, ControlUnavailable):
+                # Dispatch already happened. Keep the debit and its expiring lease.
+                self.control_unavailable = True
+
     def _request(
         self,
         url: str,
@@ -212,45 +356,39 @@ class Lookup:
     ) -> httpx.Response | None:
         host = urlsplit(url).hostname or ""
         provider = self._provider(url, params or {}) or "other"
-        metric = self._metric(provider)
-        if self.sandbox_mode and host.lower() == "res.cloudinary.com":
-            metric["suppressed_requests"] += 1
-            self.request_events.append(
-                {
-                    "provider": "cloudinary",
-                    "host": "res.cloudinary.com",
-                    "outcome": "suppressed",
-                    "reason": "sandbox_cloudinary_disabled",
-                }
-            )
+        metric = self._metric(provider, host)
+        if self._sandbox_blocked(host, provider):
             return None
         if self.rate_limiter:
             before_wait = self.rate_limiter.wait_seconds_by_host.get(host, 0.0)
-            if not self.rate_limiter.before_request(host):
-                metric["suppressed_requests"] += 1
-                self.request_events.append(
-                    {
-                        "provider": provider,
-                        "host": host,
-                        "outcome": "suppressed",
-                        "reason": self.rate_limiter.suspension_reason(host),
-                    }
+            if not self.rate_limiter.before_request(host, max_wait=self.deadline - self._clock()):
+                self._suppress(
+                    host, provider, self.rate_limiter.suspension_reason(host) or "deadline"
                 )
                 return None
-            after_wait = self.rate_limiter.wait_seconds_by_host.get(host, 0.0)
-            waited = after_wait - before_wait
-            metric["wait_seconds"] += waited
-            # Enforced pacing does not consume the per-book HTTP-response budget.
-            self.deadline += waited
+            metric["wait_seconds"] += (
+                self.rate_limiter.wait_seconds_by_host.get(host, 0.0) - before_wait
+            )
+        self._sequence += 1
+        if self.controls and not self._reserve(host, provider):
+            return None
+        remaining = self.deadline - self._clock()
+        if remaining <= 0:
+            self._suppress(host, provider, "deadline")
+            return None
+        if params is not None and host == PROVIDER_API_HOSTS["google"]:
+            if key := os.environ.get("GOOGLE_BOOKS_API_KEY"):
+                params = {**params, "key": key}
+                self.google_books_api_key_used = True
         metric["http_requests"] += 1
         self.request_sequence.append(provider)
-        request_started = time.monotonic()
+        request_started = self._clock()
         try:
             response = bounded_get(
                 url,
                 params=params,
                 headers=HEADERS,
-                timeout=timeout,
+                timeout=min(timeout, remaining),
                 deadline=self.deadline,
                 max_bytes=max_bytes,
             )
@@ -266,7 +404,7 @@ class Lookup:
                     "host": host,
                     "endpoint": urlsplit(url).path,
                     "outcome": "transport_failure",
-                    "elapsed_seconds": round(time.monotonic() - request_started, 3),
+                    "elapsed_seconds": round(self._clock() - request_started, 3),
                     "diagnostic": {
                         "exception_type": type(exc).__name__,
                         "cause_type": type(cause).__name__,
@@ -274,8 +412,7 @@ class Lookup:
                     },
                 }
             )
-            if self.rate_limiter:
-                self.rate_limiter.observe_failure(host)
+            self._observe(host, None)
             raise
         outcome = "successful" if 200 <= response.status_code < 300 else "http_error"
         if response.status_code == 404:
@@ -295,12 +432,17 @@ class Lookup:
             "endpoint": urlsplit(url).path,
             "status_code": response.status_code,
             "outcome": outcome,
-            "elapsed_seconds": round(time.monotonic() - request_started, 3),
+            "elapsed_seconds": round(self._clock() - request_started, 3),
         }
         self.request_events.append(event)
-        if self.rate_limiter:
-            if not 200 <= response.status_code < 300:
-                self.rate_limiter.observe_response(host, response.status_code, response.headers)
+        retry_after = None
+        if response.status_code == 429:
+            retry_after = retry_after_seconds(response.headers, self._wall_clock)
+            event["retry_after_seconds"] = retry_after
+        # Successful JSON is recorded after validating its shape. Images and
+        # redirects have no JSON validation step.
+        if params is None or not 200 <= response.status_code < 300:
+            self._observe(host, response, retry_after)
         if response.status_code >= 400 and response.status_code != 404:
             event["diagnostic"] = self._http_error_diagnostic(response)
         return response
@@ -346,6 +488,9 @@ class Lookup:
 
     def json(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
         provider = self._provider(url, params)
+        host = urlsplit(url).hostname or ""
+        if self._sandbox_blocked(host, provider):
+            return {}
         key = (
             "books:v2:"
             + hashlib.sha256(json.dumps([url, params], sort_keys=True).encode()).hexdigest()
@@ -353,12 +498,10 @@ class Lookup:
         saved = cache.get(key)
         if isinstance(saved, dict):
             return copy.deepcopy(saved)
-        remaining = self.deadline - time.monotonic()
+        remaining = self.deadline - self._clock()
         if remaining <= 0:
             self.failures += 1
-            self._metric(provider or "other")["deadline_exhaustions"] = (
-                self._metric(provider or "other").get("deadline_exhaustions", 0) + 1
-            )
+            self._metric(provider or "other", host)["deadline_exhaustions"] += 1
             if provider:
                 self.provider_failures[provider] = self.provider_failures.get(provider, 0) + 1
             self.request_events.append(
@@ -371,9 +514,6 @@ class Lookup:
                 }
             )
             return {}
-        if "googleapis.com" in url and os.environ.get("GOOGLE_BOOKS_API_KEY"):
-            params = {**params, "key": os.environ["GOOGLE_BOOKS_API_KEY"]}
-            self.google_books_api_key_used = True
         try:
             response = self._request(
                 url,
@@ -392,10 +532,7 @@ class Lookup:
             value = response.json()
             if not isinstance(value, dict):
                 raise ValueError("Provider response must be a JSON object")
-            if self.rate_limiter:
-                self.rate_limiter.observe_response(
-                    urlsplit(url).hostname or "", response.status_code, response.headers
-                )
+            self._observe(host, response)
             if (
                 value.get("items")
                 or value.get("docs")
@@ -417,39 +554,33 @@ class Lookup:
                 last_event["outcome"] = "invalid_response"
                 last_event["diagnostic"] = {"reason": "invalid_json_or_response_shape"}
                 self.provider_failures[provider] = self.provider_failures.get(provider, 0) + 1
-                metric = self._metric(provider)
+                metric = self._metric(provider, host)
                 metric["successful_responses"] = max(0, metric["successful_responses"] - 1)
                 metric["technical_failures"] += 1
-                if self.rate_limiter:
-                    self.rate_limiter.observe_failure(urlsplit(url).hostname or "")
+                self._observe(host, None)
             return {}
 
     def image(self, value: Any) -> str:
         url = safe_image_url(value)
         if not url:
             return ""
-        if self.sandbox_mode and urlsplit(url).hostname == "res.cloudinary.com":
-            metric = self._metric("cloudinary")
-            metric["suppressed_requests"] += 1
-            self.request_events.append(
-                {
-                    "provider": "cloudinary",
-                    "host": "res.cloudinary.com",
-                    "outcome": "suppressed",
-                    "reason": "sandbox_cloudinary_disabled",
-                }
-            )
+        host = urlsplit(url).hostname or ""
+        if self.sandbox_mode and self._sandbox_blocked(host, self._provider(url, {}) or "other"):
             return ""
         key = "book-image:v3:" + hashlib.sha256(url.encode()).hexdigest()
         saved = cache.get(key)
         if isinstance(saved, str) and safe_image_url(saved):
+            if self.sandbox_mode and self._sandbox_blocked(
+                urlsplit(saved).hostname or "", self._provider(saved, {}) or "other"
+            ):
+                return ""
             return saved
         for _ in range(3):
-            remaining = self.deadline - time.monotonic()
+            remaining = self.deadline - self._clock()
             if remaining <= 0:
                 host = urlsplit(url).hostname or ""
                 provider = self._provider(url, {}) or "other"
-                self._metric(provider)["deadline_exhaustions"] += 1
+                self._metric(provider, host)["deadline_exhaustions"] += 1
                 self.request_events.append(
                     {
                         "provider": provider,
@@ -486,6 +617,79 @@ class Lookup:
             return ""
         return ""
 
+    def image_candidate(self, url: str, *, bypass_cache: bool = True) -> ValidatedImage | None:
+        """Fetch and validate image bytes without using the legacy URL cache.
+
+        `bypass_cache` remains explicit at the call site; this method always fetches
+        fresh bytes because preview/apply must sign and revalidate the same content.
+        """
+        del bypass_cache
+        current = safe_enrichment_image_url(url)
+        if not current:
+            return None
+        for redirect_count in range(4):
+            remaining = self.deadline - self._clock()
+            if remaining <= 0:
+                host = urlsplit(current).hostname or ""
+                provider = self._provider(current, {}) or "other"
+                self._metric(provider, host)["deadline_exhaustions"] += 1
+                self.request_events.append(
+                    {
+                        "provider": provider,
+                        "host": host,
+                        "endpoint": urlsplit(current).path,
+                        "outcome": "deadline_exceeded",
+                        "diagnostic": {"reason": "per_book_deadline_exhausted"},
+                    }
+                )
+                return None
+            try:
+                response = self._request(
+                    current,
+                    params=None,
+                    timeout=min(4, remaining),
+                    max_bytes=MAX_ENRICHMENT_IMAGE_BYTES,
+                )
+            except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+                return None
+            if response is None or self._clock() >= self.deadline:
+                return None
+            if response.status_code in {301, 302, 303, 307, 308}:
+                if redirect_count == 3:
+                    return None
+                location = response.headers.get("location", "")
+                current = safe_enrichment_image_url(urljoin(current, location))
+                if not current:
+                    return None
+                continue
+            if response.status_code != 200:
+                return None
+            content = response.content
+            if not content or len(content) > MAX_ENRICHMENT_IMAGE_BYTES:
+                return None
+            if response.headers.get("content-encoding", "identity").lower() not in {
+                "",
+                "identity",
+            }:
+                return None
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            signatures = {
+                "image/jpeg": content.startswith(b"\xff\xd8\xff"),
+                "image/png": content.startswith(b"\x89PNG\r\n\x1a\n"),
+                "image/webp": content.startswith(b"RIFF")
+                and len(content) >= 12
+                and content[8:12] == b"WEBP",
+            }
+            if len(content) < 64 or not signatures.get(content_type, False):
+                return None
+            return ValidatedImage(
+                url=current,
+                content_type=content_type,
+                sha256=hashlib.sha256(content).hexdigest(),
+                size=len(content),
+            )
+        return None
+
 
 def safe_image_url(value: Any) -> str:
     if not isinstance(value, str) or not value:
@@ -500,7 +704,8 @@ def safe_image_url(value: Any) -> str:
                 or (
                     (parsed.hostname == "archive.org" and parsed.path.startswith("/download/"))
                     or (
-                        re.fullmatch(r"ia[0-9]+\.(?:us|eu)\.archive\.org", parsed.hostname or "")
+                        parsed.hostname != "archive.org"
+                        and archive_image_host(parsed.hostname or "")
                         and (
                             parsed.path.startswith("/download/")
                             or parsed.path == "/view_archive.php"
@@ -520,6 +725,66 @@ def safe_image_url(value: Any) -> str:
         if parsed.hostname == "covers.openlibrary.org"
         else url
     )
+
+
+def safe_enrichment_image_url(value: Any) -> str:
+    """Strict HTTPS allowlist for the new enrichment fetch; never admit Cloudinary."""
+    if not isinstance(value, str) or not value or len(value) > 1000:
+        return ""
+    try:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or host == "res.cloudinary.com"
+            or not (
+                host in ENRICHMENT_IMAGE_HOSTS
+                or (host == "archive.org" and parsed.path.startswith("/download/"))
+                or (
+                    archive_image_host(host)
+                    and (parsed.path.startswith("/download/") or parsed.path == "/view_archive.php")
+                )
+            )
+            or port not in {None, 443}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+        ):
+            return ""
+    except ValueError:
+        return ""
+    credential_names = {
+        "key",
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "secret",
+        "client_secret",
+        "password",
+        "auth",
+        "authorization",
+        "credential",
+        "signature",
+        "sig",
+        "x-amz-credential",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "awsaccesskeyid",
+        "x-goog-signature",
+    }
+    if any(
+        key.lower() in credential_names
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
+    ):
+        return ""
+    try:
+        normalized = str(httpx.URL(value))
+    except (httpx.InvalidURL, ValueError):
+        return ""
+    return normalized
 
 
 def objects(value: Any) -> list[dict[str, Any]]:
@@ -880,8 +1145,18 @@ def fill(result: dict[str, Any], extra: dict[str, Any], lookup: Lookup) -> None:
             }
 
 
-def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str, Any]:
-    """Only server-fetched API images are probed, never URLs from the caller."""
+def enrich_book(
+    base: dict[str, Any],
+    lookup: Lookup | None = None,
+    *,
+    requested_fields: Sequence[str] | None = None,
+    validate_cover: bool = True,
+) -> dict[str, Any]:
+    """Only server-fetched API images are probed, never URLs from the caller.
+
+    New enrichment previews set `validate_cover=False` to pass a provider URL to
+    the stricter uncached byte validator in `EnrichmentService`.
+    """
     lookup = lookup or Lookup()
     result = copy.deepcopy(base)
     isbn = normalized_identifier(result.get("isbn"))
@@ -910,7 +1185,15 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
         "openlibrary": lambda: openlibrary(lookup, isbn),
         "google": lambda: next(iter(google(lookup, "isbn:" + isbn, isbn)), {}),
     }
-    requested_fields = {field for field in METADATA_FIELDS if missing(result.get(field))}
+    requested_filter = None if requested_fields is None else set(requested_fields)
+    allowed = set(METADATA_FIELDS) | {"cover_url"}
+    if requested_filter is not None and not requested_filter <= allowed:
+        raise ValidationError("A seleção de campos é inválida.")
+    requested_metadata = {
+        field
+        for field in METADATA_FIELDS
+        if missing(result.get(field)) and (requested_filter is None or field in requested_filter)
+    }
     candidates: list[dict[str, Any]] = []
     queried: set[str] = set()
     provider_attempts: list[dict[str, Any]] = []
@@ -1007,10 +1290,10 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
                 result.update(source=extra["source"], source_id=extra["source_id"])
         return extra
 
-    while requested_fields:
+    while requested_metadata:
         needed: list[str] = []
         for field in METADATA_FIELDS:
-            if field not in requested_fields:
+            if field not in requested_metadata:
                 continue
             priorities = priority
             selected = resolve_candidates(candidates, isbn, {field}).get(field)
@@ -1025,7 +1308,7 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
             break
         fetch(next_source)
 
-    resolved = resolve_candidates(candidates, isbn, requested_fields)
+    resolved = resolve_candidates(candidates, isbn, requested_metadata)
     for field, (value, origin) in resolved.items():
         if field == "cover_url":
             continue
@@ -1052,7 +1335,9 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
             origin["alternatives"] = alternatives
         result.setdefault("provenance", {})[field] = origin
 
-    if not result.get("cover_url"):
+    if (requested_filter is None or "cover_url" in requested_filter) and not result.get(
+        "cover_url"
+    ):
         for source in priority:
             if source not in queried:
                 fetch(source)
@@ -1067,12 +1352,14 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
             if not extra:
                 continue
             event_start = len(getattr(lookup, "request_events", []))
-            image = lookup.image(extra["cover_url"])
+            image = lookup.image(extra["cover_url"]) if validate_cover else extra["cover_url"]
             if image:
                 origin = extra.get("provenance", {}).get("cover_url", {})
                 result["cover_url"] = image
                 result.setdefault("provenance", {})["cover_url"] = {**origin, "url": image}
-                cover_probe_results[source] = "candidate_valid"
+                cover_probe_results[source] = (
+                    "candidate_valid" if validate_cover else "candidate_unvalidated"
+                )
                 break
             image_events = getattr(lookup, "request_events", [])[event_start:]
             outcomes = {event.get("outcome") for event in image_events}
@@ -1140,6 +1427,8 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
                             "candidate_validation": (
                                 "verified_image"
                                 if outcome == "candidate_valid"
+                                else "pending_strict_validation"
+                                if outcome == "candidate_unvalidated"
                                 else "image_not_verified"
                             ),
                             "selected": outcome == "candidate_valid",
@@ -1210,9 +1499,9 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
             normalized = _provider_value(field, raw) if raw_present else None
             has_candidate = normalized not in (None, "", [])
             selected_candidate = (
-                has_candidate and provider == selected_provider and field in requested_fields
+                has_candidate and provider == selected_provider and field in requested_metadata
             )
-            if field not in requested_fields:
+            if field not in requested_metadata:
                 outcome = "optimization_skipped"
                 reason = "field_already_present"
                 consultation = (
@@ -1267,7 +1556,7 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
                     "consultation": consultation,
                     "candidate_value": (
                         None
-                        if field not in requested_fields
+                        if field not in requested_metadata
                         else normalized
                         if has_candidate
                         else raw
@@ -1276,7 +1565,7 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
                     ),
                     "candidate_validation": (
                         "not_evaluated_existing_value"
-                        if field not in requested_fields
+                        if field not in requested_metadata
                         else "valid"
                         if has_candidate
                         else "invalid"
@@ -1295,13 +1584,15 @@ def enrich_book(base: dict[str, Any], lookup: Lookup | None = None) -> dict[str,
     return result
 
 
-def search_books(query: str, *, sandbox_mode: bool = False) -> list[dict[str, Any]]:
+def search_books(
+    query: str, *, sandbox_mode: bool = False, lookup: Lookup | None = None
+) -> list[dict[str, Any]]:
     query = query.strip()[:200]
     if len(query) < 2:
         raise ValidationError("Informe pelo menos dois caracteres.")
     raw_isbn = query[5:].strip() if query.lower().startswith("isbn:") else query
     isbn = normalized_identifier(raw_isbn)
-    lookup = Lookup(sandbox_mode=sandbox_mode)
+    lookup = lookup or Lookup(sandbox_mode=sandbox_mode)
     if isbn:
         result = enrich_book({"isbn": isbn}, lookup)
         if result.get("title"):
@@ -1391,7 +1682,10 @@ def search_books(query: str, *, sandbox_mode: bool = False) -> list[dict[str, An
                 seen.add(identity)
         if unique:
             return unique[:24]
-    if lookup.failures:
+    if lookup.failures or any(
+        event.get("reason") in {"budget", "circuit", "concurrency"}
+        for event in lookup.request_events
+    ):
         raise ValidationError(
             "A busca externa está indisponível. Tente novamente ou cadastre manualmente."
         )

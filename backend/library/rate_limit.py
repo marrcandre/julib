@@ -6,8 +6,30 @@ import copy
 import math
 import time
 from collections.abc import Callable, Mapping
-from datetime import UTC
-from email.utils import parsedate_to_datetime
+
+from django.utils.http import parse_http_date_safe
+
+
+def retry_after_seconds(
+    headers: Mapping[str, str], wall_clock: Callable[[], float] = time.time
+) -> float | None:
+    value = next(
+        (value for key, value in headers.items() if key.lower() == "retry-after"),
+        None,
+    )
+    if not isinstance(value, str):
+        return None
+    value = value.strip(" \t")
+    if value.isascii() and value.isdecimal():
+        seconds = float(value)
+    else:
+        timestamp = parse_http_date_safe(value)
+        if timestamp is None:
+            return None
+        seconds = timestamp - wall_clock()
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
 
 
 class HostRateLimiter:
@@ -62,7 +84,7 @@ class HostRateLimiter:
     def is_suspended(self, host: str) -> bool:
         return self.suspension_reason(host) is not None
 
-    def before_request(self, host: str) -> bool:
+    def before_request(self, host: str, *, max_wait: float = math.inf) -> bool:
         """Wait for a host's pacing/cooldown deadline or suppress if suspended."""
         normalized_host = self._normalize_host(host)
         reason = self._suspended.get(normalized_host)
@@ -76,6 +98,8 @@ class HostRateLimiter:
             self._blocked_until.get(normalized_host, float("-inf")),
         )
         wait_for = max(0.0, allowed_at - now)
+        if wait_for >= max_wait:
+            return False
         if wait_for:
             self._sleep(wait_for)
             self._wait_seconds[normalized_host] = (
@@ -94,7 +118,7 @@ class HostRateLimiter:
         if status_code == 429:
             count = self._rate_limits.get(normalized_host, 0) + 1
             self._rate_limits[normalized_host] = count
-            retry_after = self._retry_after_seconds(headers)
+            retry_after = retry_after_seconds(headers, self._wall_clock)
             cooldown = (
                 max(self.min_interval, retry_after)
                 if retry_after is not None
@@ -117,7 +141,9 @@ class HostRateLimiter:
                 self._suspended[normalized_host] = reason
                 event["suspension_reason"] = reason
             else:
-                self._blocked_until[normalized_host] = self._clock() + cooldown
+                self._blocked_until[normalized_host] = max(
+                    self._blocked_until.get(normalized_host, 0.0), self._clock() + cooldown
+                )
             self._events.append(event)
             return
 
@@ -143,27 +169,6 @@ class HostRateLimiter:
             self._suspended[normalized_host] = reason
             event["suspension_reason"] = reason
         self._events.append(event)
-
-    def _retry_after_seconds(self, headers: Mapping[str, str]) -> float | None:
-        value = next(
-            (value for key, value in headers.items() if key.lower() == "retry-after"),
-            None,
-        )
-        if value is None:
-            return None
-        try:
-            seconds = float(value)
-        except (TypeError, ValueError):
-            try:
-                date = parsedate_to_datetime(value)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            if date.tzinfo is None:
-                date = date.replace(tzinfo=UTC)
-            seconds = date.timestamp() - self._wall_clock()
-        if not math.isfinite(seconds):
-            return None
-        return max(0.0, seconds)
 
     @staticmethod
     def _normalize_host(host: str) -> str:

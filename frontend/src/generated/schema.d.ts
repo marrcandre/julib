@@ -381,6 +381,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/books/enrichment/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Enrichment Catalog */
+        get: operations["library_api_enrichment_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/books/{pk}/enrichment/editions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enrichment Editions */
+        post: operations["library_api_enrichment_editions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/books/{pk}/enrichment/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enrichment Preview */
+        post: operations["library_api_enrichment_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/books/{pk}/enrichment/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enrichment Apply */
+        post: operations["library_api_enrichment_apply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/books": {
         parameters: {
             query?: never;
@@ -1115,6 +1183,122 @@ export interface components {
         LibraryNameIn: {
             /** Name */
             name: string;
+        };
+        /** EnrichmentCatalogOut */
+        EnrichmentCatalogOut: {
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /** Total */
+            total: number;
+            /** Incomplete */
+            incomplete: number;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+        };
+        /** EditionCandidateOut */
+        EditionCandidateOut: {
+            /**
+             * Record Type
+             * @constant
+             */
+            record_type: "edition";
+            /** Source */
+            source: string;
+            /** Source Id */
+            source_id: string;
+            /** Attributes */
+            attributes: {
+                [key: string]: unknown;
+            };
+            /** Edition Ref */
+            edition_ref: string;
+        };
+        /** EditionDiscoveryOut */
+        EditionDiscoveryOut: {
+            /** Items */
+            items: components["schemas"]["EditionCandidateOut"][];
+            /** Provider Limits */
+            provider_limits?: {
+                [key: string]: unknown;
+            }[];
+            /** Usage Summary */
+            usage_summary?: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** EnrichmentRateLimitedOut */
+        EnrichmentRateLimitedOut: {
+            /** Detail */
+            detail: string;
+        };
+        /** EnrichmentPreviewOut */
+        EnrichmentPreviewOut: {
+            /** Preview Token */
+            preview_token: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Per Field */
+            per_field: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+            /** Provider Limits */
+            provider_limits?: {
+                [key: string]: unknown;
+            }[];
+            /** Usage Summary */
+            usage_summary?: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** EnrichmentPreviewIn */
+        EnrichmentPreviewIn: {
+            /** Fields */
+            fields: ("title" | "subtitle" | "authors" | "publisher" | "year" | "language" | "edition" | "page_count" | "description" | "subjects" | "cover_url")[];
+            /** Edition Ref */
+            edition_ref?: string | null;
+        };
+        /** EnrichmentApplyOut */
+        EnrichmentApplyOut: {
+            /** Applied */
+            applied: string[];
+            /** Preserved */
+            preserved: string[];
+            /** Conflicts */
+            conflicts: string[];
+            /** Cover Status */
+            cover_status: string;
+            /** Provider Limits */
+            provider_limits?: {
+                [key: string]: unknown;
+            }[];
+            /** Usage Summary */
+            usage_summary?: {
+                [key: string]: unknown;
+            }[];
+            /** Book */
+            book: {
+                [key: string]: unknown;
+            };
+        };
+        /** EnrichmentApplyIn */
+        EnrichmentApplyIn: {
+            /** Preview Token */
+            preview_token: string;
+            /** Selected Fields */
+            selected_fields: ("title" | "subtitle" | "authors" | "publisher" | "year" | "language" | "edition" | "page_count" | "description" | "subjects" | "cover_url")[];
         };
         /** BookOut */
         BookOut: {
@@ -2308,6 +2492,144 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    library_api_enrichment_catalog: {
+        parameters: {
+            query?: {
+                q?: string;
+                missing?: string;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrichmentCatalogOut"];
+                };
+            };
+        };
+    };
+    library_api_enrichment_editions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pk: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description Segundos até uma nova tentativa. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EditionDiscoveryOut"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    /** @description Segundos até uma nova tentativa. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrichmentRateLimitedOut"];
+                };
+            };
+        };
+    };
+    library_api_enrichment_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pk: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrichmentPreviewIn"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description Segundos até uma nova tentativa. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrichmentPreviewOut"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    /** @description Segundos até uma nova tentativa. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrichmentRateLimitedOut"];
+                };
+            };
+        };
+    };
+    library_api_enrichment_apply: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pk: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrichmentApplyIn"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description Segundos até uma nova tentativa. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrichmentApplyOut"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    /** @description Segundos até uma nova tentativa. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrichmentRateLimitedOut"];
+                };
             };
         };
     };
