@@ -193,7 +193,10 @@ const external = ref(""),
   video = ref<HTMLVideoElement | null>(null);
 let controls: IScannerControls | undefined,
   scanLocked = false,
-  cameraAttempt = 0;
+  cameraAttempt = 0,
+  searchGeneration = 0,
+  activeSearchKey = "",
+  activeSearchController: AbortController | undefined;
 const entryMethod = ref<"camera" | "search" | "manual">("search");
 const shareOpen = ref(false),
   shareActive = ref(false);
@@ -212,6 +215,41 @@ watch(message, (value) => {
   });
   message.value = "";
 });
+function searchIdentity(value: string): string {
+  const query = trimIsbnWhitespace(value);
+  const rawIsbn = query.toLowerCase().startsWith("isbn:")
+    ? trimIsbnWhitespace(query.slice(5))
+    : query;
+  const isbn = normalizeIsbn(rawIsbn);
+  return isbn ? `isbn:${isbn}` : `text:${query}`;
+}
+function cancelSearch() {
+  searchGeneration += 1;
+  activeSearchController?.abort();
+  activeSearchController = undefined;
+  activeSearchKey = "";
+  searching.value = false;
+}
+watch(
+  external,
+  (value) => {
+    if (activeSearchController && searchIdentity(value) !== activeSearchKey)
+      cancelSearch();
+  },
+  { flush: "sync" },
+);
+watch(
+  formOpen,
+  (open) => {
+    if (!open) cancelSearch();
+  },
+  { flush: "sync" },
+);
+watch(
+  () => route.params.libraryId,
+  () => cancelSearch(),
+  { flush: "sync" },
+);
 const currentFilters = computed<CatalogFilters>(() => ({
   tag: tag.value,
   location: loc.value,
@@ -445,6 +483,7 @@ async function refresh() {
   await load();
 }
 function newBook() {
+  cancelSearch();
   ++selectionVersion;
   enriching.value = false;
   pendingRegistration.value = null;
@@ -460,24 +499,39 @@ async function find() {
     ? trimIsbnWhitespace(query.slice(5))
     : query;
   const needsEnrichment = normalizeIsbn(rawIsbn) === null;
+  const identity = searchIdentity(external.value);
+  if (activeSearchController && activeSearchKey === identity) return;
+  cancelSearch();
+  const generation = searchGeneration;
+  const controller = new AbortController();
+  activeSearchController = controller;
+  activeSearchKey = identity;
   searching.value = true;
   error.value = "";
   try {
     const results = await api<SearchCandidate[]>(
       "/search?q=" + encodeURIComponent(external.value),
+      { signal: controller.signal },
     );
+    if (generation !== searchGeneration || !formOpen.value) return;
     candidates.value = results;
     candidatesNeedEnrichment.value = needsEnrichment;
     if (!candidates.value.length)
       message.value = "Nenhum resultado. Você pode cadastrar manualmente.";
   } catch (e) {
+    if (generation !== searchGeneration || controller.signal.aborted) return;
     error.value = (e as Error).message;
   } finally {
-    searching.value = false;
+    if (generation === searchGeneration) {
+      activeSearchController = undefined;
+      activeSearchKey = "";
+      searching.value = false;
+    }
   }
 }
 async function useCandidate(candidate: SearchCandidate) {
   const needsEnrichment = candidatesNeedEnrichment.value;
+  cancelSearch();
   form.value = {
     ...blank(),
     ...candidate,
@@ -725,6 +779,7 @@ onUnmounted(() => {
   disposed = true;
   clearTimeout(searchTimer);
   ++loadVersion;
+  cancelSearch();
   stopCamera();
 });
 </script>

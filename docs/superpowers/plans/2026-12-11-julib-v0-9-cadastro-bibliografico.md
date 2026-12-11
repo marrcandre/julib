@@ -52,12 +52,12 @@
 
 **Arquivos:** `frontend/src/api.ts`, `frontend/src/pages/Books.vue`, utilitário compartilhado apenas se reduzir duplicação concreta, testes frontend e E2E de busca/câmera.
 
-**Interfaces:** controle de consulta com `AbortController` e geração monotônica/sessão de diálogo; `find()` recebe intenção explícita e sinaliza obsolescência. Cancelar em nova consulta, mudança de identidade, candidato selecionado, fechamento/reabertura e desmontagem.
+**Interfaces:** controle de consulta com `AbortController` e geração monotônica/sessão de diálogo; `find()` recebe intenção explícita e sinaliza obsolescência. Cancelar em nova consulta, mudança de identidade, candidato selecionado, fechamento/reabertura, troca de biblioteca e desmontagem. Coalescer submissões idênticas em andamento, usando ISBN normalizado para reconhecer formatações e pares ISBN-10/13 equivalentes.
 
-- [ ] Testar resposta fora de ordem, abort, clique repetido, troca ISBN, scanner novo, modal fechado e reaberto.
-- [ ] Implementar guard de geração/identidade mesmo que transporte ignore AbortSignal.
-- [ ] Confirmar que consulta idêntica em andamento é coalescida/bloqueada antes de atingir provedores; não adicionar cache/banco sem medição.
-- [ ] Executar testes direcionados de busca, câmera, API e build.
+- [x] Testar resposta fora de ordem, abort, clique repetido, troca ISBN, novo scan, modal fechado/reaberto, seleção de candidato e desmontagem.
+- [x] Implementar guard de geração/identidade mesmo que transporte ignore AbortSignal.
+- [x] Confirmar que consulta idêntica em andamento é coalescida/bloqueada antes de atingir provedores; não adicionar cache/banco sem medição.
+- [x] Executar testes direcionados de busca, câmera, API e build.
 
 ### Task 3: T3 — Estado transitório por campo e proveniência
 

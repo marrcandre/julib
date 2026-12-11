@@ -81,7 +81,11 @@ export async function api<T = unknown>(
       cache: "no-store",
     });
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") throw error;
+    if (
+      requestOptions.signal?.aborted ||
+      (error instanceof Error && error.name === "AbortError")
+    )
+      throw error;
     throw new ApiError(
       "Não foi possível confirmar o resultado. Reconecte e tente novamente; uma gravação pode ter sido concluída.",
     );

@@ -133,6 +133,68 @@ test("camera permission denial keeps manual registration available", async ({
   await expect(page.getByLabel("Título *", { exact: true })).toBeEditable();
 });
 
+test("a repeated scan coalesces while the same ISBN request is pending", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.CAMERA_FIXTURE,
+    "Requires synthetic camera launch configuration",
+  );
+  let searchCalls = 0;
+  let releaseSearch = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseSearch = resolve;
+  });
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search")) {
+      searchCalls += 1;
+      await gate;
+      return route.fulfill({
+        json: [
+          {
+            title: "O Hobbit",
+            authors: ["Tolkien"],
+            isbn: "9780261102217",
+            source: "google",
+            source_id: "test",
+          },
+        ],
+      });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Escanear ISBN" }).click();
+  try {
+    await expect.poll(() => searchCalls).toBe(1);
+    await page
+      .getByRole("button", { name: "Ler outro código", exact: true })
+      .click();
+    await page.waitForTimeout(500);
+    expect(searchCalls).toBe(1);
+  } finally {
+    releaseSearch();
+  }
+});
+
 test("closing while camera permission is pending stops the late stream", async ({
   page,
 }) => {
