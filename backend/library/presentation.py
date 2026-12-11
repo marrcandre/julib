@@ -1,8 +1,10 @@
+from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 from django.utils import timezone
 
+from .metadata import PROVENANCE_URL_MAX_LENGTH
 from .models import Book, Copy, Loan
 
 
@@ -94,6 +96,24 @@ def cover_attribution(book: Book) -> dict[str, str]:
 
 
 def candidate_credits(data: dict[str, Any]) -> dict[str, Any]:
+    data = deepcopy(data)
+    provenance = data.get("provenance")
+    if isinstance(provenance, dict):
+        cover_url = data.get("cover_url")
+        cover_origin = provenance.get("cover_url")
+        cover_source_url = cover_origin.get("url") if isinstance(cover_origin, dict) else None
+        if (isinstance(cover_url, str) and len(cover_url) > PROVENANCE_URL_MAX_LENGTH) or (
+            isinstance(cover_source_url, str) and len(cover_source_url) > PROVENANCE_URL_MAX_LENGTH
+        ):
+            data["cover_url"] = ""
+            provenance.pop("cover_url", None)
+        for origin in provenance.values():
+            if (
+                isinstance(origin, dict)
+                and isinstance(origin.get("url"), str)
+                and len(origin["url"]) > PROVENANCE_URL_MAX_LENGTH
+            ):
+                origin.pop("url")
     book = Book(
         **{
             key: data[key]

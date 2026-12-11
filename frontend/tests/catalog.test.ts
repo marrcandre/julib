@@ -9,10 +9,13 @@ it("normalizes ISBN-10 to matching ISBN-13 for duplicate confirmation", () => {
 it("validates and normalizes ISBN-10/13 using checksum and edition identity", () => {
   expect(normalizeIsbn("0-261-10221-4")).toBe("9780261102217");
   expect(normalizeIsbn("978 0 261 10221 7")).toBe("9780261102217");
+  expect(normalizeIsbn("978\u00a00261102217")).toBe("9780261102217");
+  expect(normalizeIsbn("978\t0261102217")).toBe("9780261102217");
   expect(normalizeIsbn("080442957X")).toBe("9780804429573");
   expect(normalizeIsbn("9780261102218")).toBeNull();
   expect(normalizeIsbn("978026110221")).toBeNull();
   expect(normalizeIsbn("not an ISBN")).toBeNull();
+  expect(normalizeIsbn("978026110221²")).toBeNull();
   expect(normalizeIsbn("")).toBeNull();
 });
 it("shows public tags and availability without copy details", () => {

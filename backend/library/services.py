@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from typing import Any
 
@@ -88,9 +89,11 @@ def optional_page_count(value: Any) -> int | None:
 
 
 def normalize_isbn(value: str) -> str:
-    value = value.replace("-", "").replace(" ", "").strip().upper()
+    value = re.sub(r"[\s-]", "", value).upper()
     if not value:
         return ""
+    if not value.isascii():
+        raise ValidationError("ISBN inválido. Confira o código ou deixe em branco.")
     if len(value) == 10 and value[:9].isdigit() and (value[-1].isdigit() or value[-1] == "X"):
         digits = [int(c) if c != "X" else 10 for c in value]
         if sum((10 - i) * d for i, d in enumerate(digits)) % 11 == 0:

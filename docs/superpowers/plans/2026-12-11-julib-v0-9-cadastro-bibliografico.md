@@ -41,6 +41,8 @@
 - [x] Ver cada teste falhar pela lacuna correspondente.
 - [x] Implementar schemas/tipos e validação mínima compartilhada sem segunda chamada a `/search/enrich` após busca ISBN.
 - [x] Executar testes direcionados, schema export/generation e build TypeScript.
+- [x] Na revisão independente, evitar POST redundante de enriquecimento em resultados ISBN, descartar proveniência de capa acima do limite sem falhar a lista e alinhar normalização de whitespace/dígitos entre frontend e backend.
+- [x] Verificar por E2E que candidatos textuais continuam usando exatamente uma chamada a `/search/enrich`.
 
 ### Task 2: T2 — Controle compartilhado de consultas
 

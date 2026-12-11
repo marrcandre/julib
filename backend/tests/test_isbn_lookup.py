@@ -9,6 +9,28 @@ def response(url, data, status=200):
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        "978\u00a00261102217",
+        "978\t0261102217",
+    ],
+)
+def test_backend_isbn_normalization_accepts_unicode_whitespace(value):
+    from library.services import normalize_isbn
+
+    assert normalize_isbn(value) == "9780261102217"
+
+
+def test_backend_isbn_normalization_rejects_non_ascii_digits():
+    from django.core.exceptions import ValidationError
+
+    from library.services import normalize_isbn
+
+    with pytest.raises(ValidationError):
+        normalize_isbn("978026110221²")
+
+
+@pytest.mark.parametrize(
     ("query", "isbn", "returned"),
     [
         ("9788570550156", "9788570550156", "8570550154"),
@@ -136,6 +158,56 @@ def test_explicit_invalid_isbn_is_rejected_without_text_search(client, member, m
     assert result.status_code in (400, 422)
     assert "ISBN" in result.json()["detail"]
     assert calls == []
+
+
+@pytest.mark.django_db
+def test_long_cover_provenance_does_not_break_typed_search_results(client, member, monkeypatch):
+    from library.models import Library, Membership
+
+    long_url = "https://books.google.com/books/content?id=long&extra=" + "x" * 1100
+    candidates = [
+        {
+            "title": "Candidato válido",
+            "authors": ["Autor"],
+            "isbn": "",
+            "source": "openlibrary",
+            "source_id": "OL1M",
+            "provenance": {},
+        },
+        {
+            "title": "Candidato com URL extensa",
+            "authors": ["Autor"],
+            "isbn": "",
+            "source": "google",
+            "source_id": "long",
+            "cover_url": long_url,
+            "provenance": {
+                "cover_url": {
+                    "source": "google",
+                    "source_id": "long",
+                    "url": long_url,
+                }
+            },
+        },
+    ]
+    monkeypatch.setattr("library.providers.search_books", lambda *args, **kwargs: candidates)
+    library = Library.objects.create(name="Casa")
+    Membership.objects.create(library=library, user=member)
+
+    result = client.get(
+        "/api/v1/search",
+        {"q": "livro"},
+        HTTP_X_LIBRARY_ID=str(library.pk),
+    )
+
+    assert result.status_code == 200
+    items = result.json()
+    assert [item["title"] for item in items] == [
+        "Candidato válido",
+        "Candidato com URL extensa",
+    ]
+    assert items[1]["cover_url"] == ""
+    assert "cover_url" not in items[1]["provenance"]
 
 
 def test_brasilapi_attribution_and_google_cover_provenance():

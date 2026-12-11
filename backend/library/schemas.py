@@ -7,6 +7,7 @@ from pydantic import Field
 
 from .metadata import (
     DESCRIPTION_MAX_LENGTH,
+    PROVENANCE_URL_MAX_LENGTH,
     SUBJECT_MAX_LENGTH,
     SUBJECTS_MAX_ITEMS,
     SUBTITLE_MAX_LENGTH,
@@ -90,7 +91,7 @@ class ProvenanceEntry(Schema):
     alternatives: list[str] = Field(default_factory=list, max_length=4)
     source: str = Field(max_length=40)
     source_id: str = Field(default="", max_length=300)
-    url: str = Field(default="", max_length=1000)
+    url: str = Field(default="", max_length=PROVENANCE_URL_MAX_LENGTH)
     record_type: Literal["edition", "work"] | None = None
 
 

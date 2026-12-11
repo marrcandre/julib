@@ -29,7 +29,7 @@ import {
   computed,
   type Ref,
 } from "vue";
-import { canonicalIsbn, isbnFromBarcode } from "../isbn";
+import { canonicalIsbn, isbnFromBarcode, normalizeIsbn } from "../isbn";
 import { useRoute, useRouter, onBeforeRouteLeave } from "vue-router";
 import {
   readCatalogQuery,
@@ -182,6 +182,7 @@ const bulkOpen = ref(false),
   missingLocation = ref(initialCatalog.missing);
 const external = ref(""),
   candidates = ref<SearchCandidate[]>([]),
+  candidatesNeedEnrichment = ref(true),
   searching = ref(false),
   camera = ref(false),
   video = ref<HTMLVideoElement | null>(null);
@@ -449,6 +450,11 @@ function newBook() {
   formOpen.value = true;
 }
 async function find() {
+  const query = external.value.trim();
+  const rawIsbn = query.toLowerCase().startsWith("isbn:")
+    ? query.slice(5).trim()
+    : query;
+  candidatesNeedEnrichment.value = normalizeIsbn(rawIsbn) === null;
   searching.value = true;
   error.value = "";
   try {
@@ -464,6 +470,7 @@ async function find() {
   }
 }
 async function useCandidate(candidate: SearchCandidate) {
+  const needsEnrichment = candidatesNeedEnrichment.value;
   form.value = {
     ...blank(),
     ...candidate,
@@ -473,6 +480,7 @@ async function useCandidate(candidate: SearchCandidate) {
     tag_ids: [],
   };
   candidates.value = [];
+  if (!needsEnrichment) return;
   const key = operationKey.value;
   const snapshot = JSON.stringify(form.value);
   const version = ++selectionVersion;
