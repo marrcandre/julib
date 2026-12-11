@@ -31,7 +31,7 @@
 
 ## Tarefas
 
-### T1 — Contrato de busca e ISBN
+### Task 1: T1 — Contrato de busca e ISBN
 
 **Arquivos:** `backend/library/schemas.py`, `backend/library/api.py`, `backend/library/providers.py` se a intenção ISBN precisar de validação explícita, `frontend/src/isbn.ts`, tipos OpenAPI gerados, testes de schema/lookup/ISBN.
 
@@ -42,7 +42,7 @@
 - [ ] Implementar schemas/tipos e validação mínima compartilhada sem segunda chamada a `/search/enrich` após busca ISBN.
 - [ ] Executar testes direcionados, schema export/generation e build TypeScript.
 
-### T2 — Controle compartilhado de consultas
+### Task 2: T2 — Controle compartilhado de consultas
 
 **Arquivos:** `frontend/src/api.ts`, `frontend/src/pages/Books.vue`, utilitário compartilhado apenas se reduzir duplicação concreta, testes frontend e E2E de busca/câmera.
 
@@ -53,7 +53,7 @@
 - [ ] Confirmar que consulta idêntica em andamento é coalescida/bloqueada antes de atingir provedores; não adicionar cache/banco sem medição.
 - [ ] Executar testes direcionados de busca, câmera, API e build.
 
-### T3 — Estado transitório por campo e proveniência
+### Task 3: T3 — Estado transitório por campo e proveniência
 
 **Arquivos:** `frontend/src/pages/Books.vue`, tipos de cadastro, `backend/library/schemas.py`, `backend/library/services.py`, testes de proveniência/cadastro e testes de interface.
 
@@ -64,7 +64,7 @@
 - [ ] Deduplicar autores por trim/espaços/casefold conservando ordem e primeira grafia; não unir listas conflitantes nem tocar tags.
 - [ ] Executar pytest de proveniência/schema e Vitest do formulário.
 
-### T4 — Busca e revisão no cadastro
+### Task 4: T4 — Busca e revisão no cadastro
 
 **Arquivos:** `frontend/src/pages/Books.vue`, componente de sugestão somente se for reutilizado por mais de um fluxo, testes frontend e E2E.
 
@@ -76,7 +76,7 @@
 - [ ] Verificar teclado, foco, leitores de tela, mensagens de status e layout móvel.
 - [ ] Executar Vitest, E2E direcionado e build.
 
-### T5 — Identidade ISBN e recuperação idempotente
+### Task 5: T5 — Identidade ISBN e recuperação idempotente
 
 **Arquivos:** `frontend/src/pages/Books.vue`, `frontend/src/api.ts`, módulo utilitário focalizado de estado local se necessário, testes de cadastro/retry e E2E multi-biblioteca. Nenhuma migration ou rota nova no plano-base.
 
@@ -89,7 +89,7 @@
 - [ ] Não limpar em resultado desconhecido ou genericamente por status <500. Conflito/tombstone/recibo suspeito impede chave nova e exige conferência do catálogo; storage indisponível impede o primeiro POST.
 - [ ] Executar testes backend/frontend e E2E isolado; provar nenhuma gravação/upload antes de confirmação.
 
-### T6 — Regressões, revisão e documentação
+### Task 6: T6 — Regressões, revisão e documentação
 
 **Arquivos:** testes existentes de ISBN, câmera, enriquecimento, imports, proveniência, schema, idempotência e interface; `docs/backlog.md`, `docs/implementation-status.md`, `docs/operations.md`, changelog/notas de release apenas quando apropriado; atualizar brief/evidências vinculados.
 
