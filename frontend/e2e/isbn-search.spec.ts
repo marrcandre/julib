@@ -225,3 +225,58 @@ test("a failed ISBN search does not suppress enrichment of prior text candidates
 }) => {
   await verifyFailedSearchRetainsIntent(page, "O Hobbit", "9780261102217", 1);
 });
+
+test("Unicode whitespace before the ISBN prefix keeps direct ISBN results", async ({
+  page,
+}) => {
+  let enrichCalls = 0;
+  await page.route("**/api/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search/enrich")) {
+      enrichCalls += 1;
+      return route.fulfill({ json: { title: "Redundante" } });
+    }
+    if (url.pathname.endsWith("/search"))
+      return route.fulfill({
+        json: [
+          {
+            title: "Candidato ISBN",
+            authors: ["Autor"],
+            isbn: "9780261102217",
+            source: "openlibrary",
+            source_id: "OL1M",
+          },
+        ],
+      });
+    return route.fulfill({ json: [] });
+  });
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Buscar livro" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Buscar em APIs" })
+    .fill("\u0085isbn:9780261102217");
+  await dialog.getByRole("button", { name: "Buscar dados", exact: true }).click();
+  await dialog.getByRole("button", { name: /Candidato ISBN/ }).click();
+  await expect.poll(() => enrichCalls).toBe(0);
+  await expect(dialog.getByLabel("ISBN", { exact: true })).toHaveValue(
+    "9780261102217",
+  );
+});

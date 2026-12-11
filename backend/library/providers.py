@@ -26,7 +26,7 @@ from .metadata import (
     normalize_subjects,
 )
 from .rate_limit import HostRateLimiter, retry_after_seconds
-from .services import normalize_isbn, optional_page_count
+from .services import ISBN_SEPARATORS, normalize_isbn, optional_page_count, trim_isbn_whitespace
 
 HEADERS = {"User-Agent": "Julib/0.1 (personal-library; marcoandre@gmail.com)"}
 FIELDS = ("title", "authors", "publisher", "year", "language", "page_count", "edition")
@@ -1587,12 +1587,12 @@ def enrich_book(
 def search_books(
     query: str, *, sandbox_mode: bool = False, lookup: Lookup | None = None
 ) -> list[dict[str, Any]]:
-    query = query.strip()[:200]
+    query = trim_isbn_whitespace(query)[:200]
     if len(query) < 2:
         raise ValidationError("Informe pelo menos dois caracteres.")
     explicit_isbn = query.lower().startswith("isbn:")
-    raw_isbn = query[5:].strip() if explicit_isbn else query
-    compact_isbn = re.sub(r"[\s-]", "", raw_isbn).upper()
+    raw_isbn = trim_isbn_whitespace(query[5:]) if explicit_isbn else query
+    compact_isbn = ISBN_SEPARATORS.sub("", raw_isbn).upper()
     isbn_shaped = len(compact_isbn) in {10, 13} and bool(re.fullmatch(r"[0-9X]+", compact_isbn))
     isbn = normalized_identifier(raw_isbn) if explicit_isbn or isbn_shaped else ""
     if (explicit_isbn or isbn_shaped) and not isbn:

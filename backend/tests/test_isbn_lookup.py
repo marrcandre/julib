@@ -38,6 +38,14 @@ def test_backend_isbn_normalization_rejects_non_ascii_digits():
         ("9788570550156", "9788570550156", "8570550154"),
         ("isbn:9786583581112", "9786583581112", "9786583581112"),
         ("978-85-7055-015-6", "9788570550156", "8570550154"),
+        ("\ufeff9788570550156", "9788570550156", "8570550154"),
+        ("\u0085" + "9788570550156", "9788570550156", "8570550154"),
+        ("\ufeffisbn:9788570550156", "9788570550156", "8570550154"),
+        (
+            "\u0085" + "isbn:" + "\ufeff" + "9788570550156",
+            "9788570550156",
+            "8570550154",
+        ),
     ],
 )
 def test_brazilian_isbn_fallback_normalizes_and_matches(monkeypatch, query, isbn, returned):
@@ -114,6 +122,19 @@ def test_isbn_search_rejects_wrong_editions_and_preserves_text_search(monkeypatc
     assert search_books("Outra edição")[0]["title"] == "Outra edição"
     assert len(calls) == 2
     assert "openlibrary" in calls[0] and "googleapis" in calls[1]
+
+
+def test_invalid_isbn_with_unicode_separators_is_rejected_without_providers(monkeypatch):
+    from django.core.exceptions import ValidationError
+
+    calls = []
+    monkeypatch.setattr(
+        "library.providers.bounded_get",
+        lambda url, **kwargs: calls.append(url),
+    )
+    with pytest.raises(ValidationError, match="ISBN"):
+        search_books("\ufeff9780261102218")
+    assert calls == []
 
 
 def test_missing_isbn_is_not_found_and_network_failure_is_honest(monkeypatch):

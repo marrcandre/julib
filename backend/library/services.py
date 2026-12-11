@@ -8,9 +8,11 @@ from django.db import transaction
 from .metadata import normalize_subjects, validate_subjects
 from .models import Book, Copy, Library, Location, Membership, Tag, User
 
-ISBN_SEPARATORS = re.compile(
-    r"[\t\n\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff-]"
+ISBN_WHITESPACE_PATTERN = (
+    r"\t\n\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
+ISBN_SEPARATORS = re.compile(f"[{ISBN_WHITESPACE_PATTERN}-]")
+ISBN_WHITESPACE_EDGES = re.compile(f"^[{ISBN_WHITESPACE_PATTERN}]+|[{ISBN_WHITESPACE_PATTERN}]+$")
 
 LAST_ADMIN_ERROR = "A biblioteca precisa manter pelo menos um administrador."
 
@@ -113,6 +115,10 @@ def normalize_isbn(value: str) -> str:
     ):
         return value
     raise ValidationError("ISBN inválido. Confira o código ou deixe em branco.")
+
+
+def trim_isbn_whitespace(value: str) -> str:
+    return ISBN_WHITESPACE_EDGES.sub("", value)
 
 
 def owned(model: Any, library: Library, pk: int, *, lock: bool = False) -> Any:

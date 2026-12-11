@@ -29,7 +29,12 @@ import {
   computed,
   type Ref,
 } from "vue";
-import { canonicalIsbn, isbnFromBarcode, normalizeIsbn } from "../isbn";
+import {
+  canonicalIsbn,
+  isbnFromBarcode,
+  normalizeIsbn,
+  trimIsbnWhitespace,
+} from "../isbn";
 import { useRoute, useRouter, onBeforeRouteLeave } from "vue-router";
 import {
   readCatalogQuery,
@@ -450,9 +455,9 @@ function newBook() {
   formOpen.value = true;
 }
 async function find() {
-  const query = external.value.trim();
+  const query = trimIsbnWhitespace(external.value);
   const rawIsbn = query.toLowerCase().startsWith("isbn:")
-    ? query.slice(5).trim()
+    ? trimIsbnWhitespace(query.slice(5))
     : query;
   const needsEnrichment = normalizeIsbn(rawIsbn) === null;
   searching.value = true;

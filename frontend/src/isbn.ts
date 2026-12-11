@@ -1,4 +1,13 @@
-const isbnSeparators = /[\t\n\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff-]/g;
+const isbnWhitespace = String.raw`\t\n\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff`;
+const isbnSeparators = new RegExp(`[${isbnWhitespace}-]`, "g");
+const isbnWhitespaceEdges = new RegExp(
+  `^[${isbnWhitespace}]+|[${isbnWhitespace}]+$`,
+  "g",
+);
+
+export function trimIsbnWhitespace(raw: string): string {
+  return raw.replace(isbnWhitespaceEdges, "");
+}
 
 export function normalizeIsbn(raw: string): string | null {
   const value = raw.replace(isbnSeparators, "").toUpperCase();
