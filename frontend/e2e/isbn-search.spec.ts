@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 
 test("Brazilian ISBN results omit optional branding and preserve edition data", async ({
   page,
@@ -134,4 +134,94 @@ test("text candidates still use the shared enrichment endpoint when selected", a
   await expect(page.getByLabel("Título *", { exact: true })).toHaveValue(
     "O Hobbit enriquecido",
   );
+});
+
+async function verifyFailedSearchRetainsIntent(
+  page: Page,
+  initialQuery: string,
+  failingQuery: string,
+  expectedEnrichCalls: number,
+) {
+  const isbn = "9780261102217";
+  let searchCalls = 0;
+  let enrichCalls = 0;
+  await page.route("**/api/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search/enrich")) {
+      enrichCalls += 1;
+      return route.fulfill({
+        json: {
+          title: "Resultado textual enriquecido",
+          authors: ["Autor"],
+          isbn,
+          source: "openlibrary",
+          source_id: "OL1M",
+        },
+      });
+    }
+    if (url.pathname.endsWith("/search")) {
+      searchCalls += 1;
+      if (searchCalls % 2 === 0)
+        return route.fulfill({ status: 503, json: { detail: "Indisponível" } });
+      const query = url.searchParams.get("q") || "";
+      const fromIsbn = query === isbn;
+      return route.fulfill({
+        json: [
+          {
+            title: fromIsbn ? "Candidato ISBN" : "Candidato textual",
+            authors: ["Autor"],
+            isbn: fromIsbn ? isbn : "",
+            source: "openlibrary",
+            source_id: fromIsbn ? "ISBN1" : "TEXT1",
+          },
+        ],
+      });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Buscar livro" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  const search = dialog.getByRole("textbox", { name: "Buscar em APIs" });
+  await search.fill(initialQuery);
+  await dialog.getByRole("button", { name: "Buscar dados", exact: true }).click();
+  const candidate = initialQuery === isbn ? "Candidato ISBN" : "Candidato textual";
+  const candidateButton = dialog.getByRole("button", { name: new RegExp(candidate) });
+  await expect(candidateButton).toBeVisible();
+  await search.fill(failingQuery);
+  await dialog.getByRole("button", { name: "Buscar dados", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(candidateButton).toBeVisible();
+  await candidateButton.click();
+  await expect.poll(() => enrichCalls).toBe(expectedEnrichCalls);
+}
+
+test("a failed text search does not re-enrich prior ISBN candidates", async ({
+  page,
+}) => {
+  await verifyFailedSearchRetainsIntent(page, "9780261102217", "O Hobbit", 0);
+});
+
+test("a failed ISBN search does not suppress enrichment of prior text candidates", async ({
+  page,
+}) => {
+  await verifyFailedSearchRetainsIntent(page, "O Hobbit", "9780261102217", 1);
 });

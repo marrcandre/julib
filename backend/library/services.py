@@ -8,6 +8,10 @@ from django.db import transaction
 from .metadata import normalize_subjects, validate_subjects
 from .models import Book, Copy, Library, Location, Membership, Tag, User
 
+ISBN_SEPARATORS = re.compile(
+    r"[\t\n\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff-]"
+)
+
 LAST_ADMIN_ERROR = "A biblioteca precisa manter pelo menos um administrador."
 
 
@@ -89,7 +93,7 @@ def optional_page_count(value: Any) -> int | None:
 
 
 def normalize_isbn(value: str) -> str:
-    value = re.sub(r"[\s-]", "", value).upper()
+    value = ISBN_SEPARATORS.sub("", value).upper()
     if not value:
         return ""
     if not value.isascii():

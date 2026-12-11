@@ -43,6 +43,9 @@
 - [x] Executar testes direcionados, schema export/generation e build TypeScript.
 - [x] Na revisão independente, evitar POST redundante de enriquecimento em resultados ISBN, descartar proveniência de capa acima do limite sem falhar a lista e alinhar normalização de whitespace/dígitos entre frontend e backend.
 - [x] Verificar por E2E que candidatos textuais continuam usando exatamente uma chamada a `/search/enrich`.
+- [x] Manter a intenção de enriquecimento associada aos candidatos da última busca bem-sucedida; cobrir as duas ordens de consulta quando a busca seguinte falha.
+- [x] Usar e testar o mesmo conjunto explícito de separadores ISBN no frontend e backend.
+- Compatibility note: `/search/enrich` accepts `tag_ids` but its typed candidate response omits them; the current frontend retains personal tags while applying enrichment. Keep this contract distinction in mind for future API consumers.
 
 ### Task 2: T2 — Controle compartilhado de consultas
 

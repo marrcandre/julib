@@ -454,13 +454,15 @@ async function find() {
   const rawIsbn = query.toLowerCase().startsWith("isbn:")
     ? query.slice(5).trim()
     : query;
-  candidatesNeedEnrichment.value = normalizeIsbn(rawIsbn) === null;
+  const needsEnrichment = normalizeIsbn(rawIsbn) === null;
   searching.value = true;
   error.value = "";
   try {
-    candidates.value = await api<SearchCandidate[]>(
+    const results = await api<SearchCandidate[]>(
       "/search?q=" + encodeURIComponent(external.value),
     );
+    candidates.value = results;
+    candidatesNeedEnrichment.value = needsEnrichment;
     if (!candidates.value.length)
       message.value = "Nenhum resultado. Você pode cadastrar manualmente.";
   } catch (e) {

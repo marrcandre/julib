@@ -13,6 +13,8 @@ def response(url, data, status=200):
     [
         "978\u00a00261102217",
         "978\t0261102217",
+        "978\ufeff0261102217",
+        "978\u00850261102217",
     ],
 )
 def test_backend_isbn_normalization_accepts_unicode_whitespace(value):

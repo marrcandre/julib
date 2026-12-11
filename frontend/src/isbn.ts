@@ -1,5 +1,7 @@
+const isbnSeparators = /[\t\n\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff-]/g;
+
 export function normalizeIsbn(raw: string): string | null {
-  const value = raw.replace(/[\s-]/g, "").toUpperCase();
+  const value = raw.replace(isbnSeparators, "").toUpperCase();
   if (/^\d{9}[\dX]$/.test(value)) {
     const sum = [...value].reduce(
       (total, c, i) => total + (10 - i) * (c === "X" ? 10 : Number(c)),
@@ -32,7 +34,7 @@ export function normalizeIsbn(raw: string): string | null {
 }
 
 export function canonicalIsbn(raw: string): string {
-  return normalizeIsbn(raw) ?? raw.replace(/[\s-]/g, "").toUpperCase();
+  return normalizeIsbn(raw) ?? raw.replace(isbnSeparators, "").toUpperCase();
 }
 
 export function isbnFromBarcode(raw: string): string | null {
