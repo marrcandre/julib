@@ -3,6 +3,7 @@ export type Tag = components["schemas"]["TagOut"];
 export type Location = components["schemas"]["LocationOut"];
 export type Copy = components["schemas"]["CopyOut"];
 export type Book = components["schemas"]["BookOut"];
+export type SearchCandidate = components["schemas"]["SearchCandidateOut"];
 export type Person = components["schemas"]["PersonOut"];
 export type Loan = components["schemas"]["LoanOut"];
 export type EnrichmentField =

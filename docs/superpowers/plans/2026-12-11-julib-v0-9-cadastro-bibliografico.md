@@ -37,10 +37,10 @@
 
 **Interfaces:** criar schema de candidato para a resposta-lista de `GET /search`, preservando formato e campos consumidos por câmera, ISBN e texto. Fornecer normalização/validação frontend ISBN-10/13 equivalente ao backend.
 
-- [ ] Escrever testes de contrato/lista e ISBN-10, ISBN-13, checksum inválido e ISBN explicitamente inválido que não cai em busca textual.
-- [ ] Ver cada teste falhar pela lacuna correspondente.
-- [ ] Implementar schemas/tipos e validação mínima compartilhada sem segunda chamada a `/search/enrich` após busca ISBN.
-- [ ] Executar testes direcionados, schema export/generation e build TypeScript.
+- [x] Escrever testes de contrato/lista e ISBN-10, ISBN-13, checksum inválido e ISBN explicitamente inválido que não cai em busca textual.
+- [x] Ver cada teste falhar pela lacuna correspondente.
+- [x] Implementar schemas/tipos e validação mínima compartilhada sem segunda chamada a `/search/enrich` após busca ISBN.
+- [x] Executar testes direcionados, schema export/generation e build TypeScript.
 
 ### Task 2: T2 — Controle compartilhado de consultas
 

@@ -938,7 +938,7 @@ def return_book(request: HttpRequest, pk: int, payload: s.ReturnIn) -> dict[str,
     return loan_data(circulation.return_loan(require_library(request), pk, payload.returned_on))
 
 
-@api.get("/search")
+@api.get("/search", response=list[s.SearchCandidateOut])
 def search(request: HttpRequest, q: str) -> list[dict[str, Any]]:
     require_library(request)
     return [
@@ -947,7 +947,7 @@ def search(request: HttpRequest, q: str) -> list[dict[str, Any]]:
     ]
 
 
-@api.post("/search/enrich")
+@api.post("/search/enrich", response=s.SearchCandidateOut)
 def enrich_search(request: HttpRequest, payload: s.BookIn) -> dict[str, Any]:
     require_library(request)
     return candidate_credits(providers.enrich_book(payload.model_dump(), providers.Lookup.shared()))

@@ -51,6 +51,7 @@ import {
   post,
   locationLabel,
   type Book,
+  type SearchCandidate,
   type Location,
   type Tag,
   type Session,
@@ -180,7 +181,7 @@ const error = ref(""),
 const bulkOpen = ref(false),
   missingLocation = ref(initialCatalog.missing);
 const external = ref(""),
-  candidates = ref<Partial<Book>[]>([]),
+  candidates = ref<SearchCandidate[]>([]),
   searching = ref(false),
   camera = ref(false),
   video = ref<HTMLVideoElement | null>(null);
@@ -451,7 +452,7 @@ async function find() {
   searching.value = true;
   error.value = "";
   try {
-    candidates.value = await api<Partial<Book>[]>(
+    candidates.value = await api<SearchCandidate[]>(
       "/search?q=" + encodeURIComponent(external.value),
     );
     if (!candidates.value.length)
@@ -462,7 +463,7 @@ async function find() {
     searching.value = false;
   }
 }
-async function useCandidate(candidate: Partial<Book>) {
+async function useCandidate(candidate: SearchCandidate) {
   form.value = {
     ...blank(),
     ...candidate,
@@ -477,7 +478,7 @@ async function useCandidate(candidate: Partial<Book>) {
   const version = ++selectionVersion;
   enriching.value = true;
   try {
-    const enriched = await post<Partial<Book>>("/search/enrich", {
+    const enriched = await post<SearchCandidate>("/search/enrich", {
       ...form.value,
       authors: (candidate.authors || []).filter(Boolean),
     });

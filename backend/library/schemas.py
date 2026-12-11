@@ -115,6 +115,30 @@ class BookIn(Schema):
     tag_ids: list[int] = Field(default_factory=list)
 
 
+class SearchCandidateOut(Schema):
+    """Unpersisted bibliographic metadata returned by the shared search flow."""
+
+    title: str
+    subtitle: str = ""
+    description: str = ""
+    subjects: list[str] = Field(default_factory=list)
+    authors: list[str] = Field(default_factory=list)
+    isbn: str = ""
+    publisher: str = ""
+    edition: str = ""
+    year: str = ""
+    language: str = ""
+    page_count: int | None = None
+    cover_url: str = ""
+    source: str = ""
+    source_id: str = ""
+    provenance: dict[str, ProvenanceEntry] = Field(default_factory=dict)
+    metadata_attribution_name: str = ""
+    metadata_attribution_url: str = ""
+    attribution_name: str = ""
+    attribution_url: str = ""
+
+
 class CopyIn(Schema):
     book_id: int
     location_id: int | None = None

@@ -1,4 +1,4 @@
-export function canonicalIsbn(raw: string): string {
+export function normalizeIsbn(raw: string): string | null {
   const value = raw.replace(/[\s-]/g, "").toUpperCase();
   if (/^\d{9}[\dX]$/.test(value)) {
     const sum = [...value].reduce(
@@ -18,15 +18,26 @@ export function canonicalIsbn(raw: string): string {
       return base + check;
     }
   }
-  return value;
+  if (
+    /^\d{13}$/.test(value) &&
+    [...value].reduce(
+      (total, c, i) => total + Number(c) * (i % 2 ? 3 : 1),
+      0,
+    ) %
+      10 ===
+      0
+  )
+    return value;
+  return null;
+}
+
+export function canonicalIsbn(raw: string): string {
+  return normalizeIsbn(raw) ?? raw.replace(/[\s-]/g, "").toUpperCase();
 }
 
 export function isbnFromBarcode(raw: string): string | null {
-  const isbn = canonicalIsbn(raw);
+  const isbn = normalizeIsbn(raw);
+  if (!isbn) return null;
   if (!/^97[89]\d{10}$/.test(isbn)) return null;
-  const sum = [...isbn].reduce(
-    (total, digit, i) => total + Number(digit) * (i % 2 ? 3 : 1),
-    0,
-  );
-  return sum % 10 === 0 ? isbn : null;
+  return isbn;
 }

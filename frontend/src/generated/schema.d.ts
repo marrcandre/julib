@@ -1698,6 +1698,94 @@ export interface components {
              */
             returned_on: string;
         };
+        /**
+         * SearchCandidateOut
+         * @description Unpersisted bibliographic metadata returned by the shared search flow.
+         */
+        SearchCandidateOut: {
+            /** Title */
+            title: string;
+            /**
+             * Subtitle
+             * @default
+             */
+            subtitle: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Subjects */
+            subjects?: string[];
+            /** Authors */
+            authors?: string[];
+            /**
+             * Isbn
+             * @default
+             */
+            isbn: string;
+            /**
+             * Publisher
+             * @default
+             */
+            publisher: string;
+            /**
+             * Edition
+             * @default
+             */
+            edition: string;
+            /**
+             * Year
+             * @default
+             */
+            year: string;
+            /**
+             * Language
+             * @default
+             */
+            language: string;
+            /** Page Count */
+            page_count?: number | null;
+            /**
+             * Cover Url
+             * @default
+             */
+            cover_url: string;
+            /**
+             * Source
+             * @default
+             */
+            source: string;
+            /**
+             * Source Id
+             * @default
+             */
+            source_id: string;
+            /** Provenance */
+            provenance?: {
+                [key: string]: components["schemas"]["ProvenanceEntry"];
+            };
+            /**
+             * Metadata Attribution Name
+             * @default
+             */
+            metadata_attribution_name: string;
+            /**
+             * Metadata Attribution Url
+             * @default
+             */
+            metadata_attribution_url: string;
+            /**
+             * Attribution Name
+             * @default
+             */
+            attribution_name: string;
+            /**
+             * Attribution Url
+             * @default
+             */
+            attribution_url: string;
+        };
         /** MediaIn */
         MediaIn: {
             /** Public Id */
@@ -3130,7 +3218,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["SearchCandidateOut"][];
+                };
             };
         };
     };
@@ -3152,7 +3242,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["SearchCandidateOut"];
+                };
             };
         };
     };

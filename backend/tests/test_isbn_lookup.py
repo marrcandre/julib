@@ -113,6 +113,31 @@ def test_missing_isbn_is_not_found_and_network_failure_is_honest(monkeypatch):
         search_books("9788570550156")
 
 
+@pytest.mark.django_db
+def test_explicit_invalid_isbn_is_rejected_without_text_search(client, member, monkeypatch):
+    from library.models import Library, Membership
+
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        return response(url, {"docs": []})
+
+    monkeypatch.setattr("library.providers.bounded_get", get)
+    library = Library.objects.create(name="Casa")
+    Membership.objects.create(library=library, user=member)
+
+    result = client.get(
+        "/api/v1/search",
+        {"q": "isbn:9780261102218"},
+        HTTP_X_LIBRARY_ID=str(library.pk),
+    )
+
+    assert result.status_code in (400, 422)
+    assert "ISBN" in result.json()["detail"]
+    assert calls == []
+
+
 def test_brasilapi_attribution_and_google_cover_provenance():
     from library.models import Book
     from library.presentation import cover_attribution

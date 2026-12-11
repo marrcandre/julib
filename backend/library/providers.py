@@ -1590,8 +1590,13 @@ def search_books(
     query = query.strip()[:200]
     if len(query) < 2:
         raise ValidationError("Informe pelo menos dois caracteres.")
-    raw_isbn = query[5:].strip() if query.lower().startswith("isbn:") else query
-    isbn = normalized_identifier(raw_isbn)
+    explicit_isbn = query.lower().startswith("isbn:")
+    raw_isbn = query[5:].strip() if explicit_isbn else query
+    compact_isbn = re.sub(r"[\s-]", "", raw_isbn).upper()
+    isbn_shaped = len(compact_isbn) in {10, 13} and bool(re.fullmatch(r"[0-9X]+", compact_isbn))
+    isbn = normalized_identifier(raw_isbn) if explicit_isbn or isbn_shaped else ""
+    if (explicit_isbn or isbn_shaped) and not isbn:
+        raise ValidationError("ISBN inválido. Confira o código.")
     lookup = lookup or Lookup(sandbox_mode=sandbox_mode)
     if isbn:
         result = enrich_book({"isbn": isbn}, lookup)
