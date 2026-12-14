@@ -627,6 +627,7 @@ async function useCandidate(candidate: SearchCandidate) {
   if (!needsEnrichment) return;
   const key = operationKey.value;
   const snapshot = JSON.stringify(form.value);
+  const fieldStateSnapshot = JSON.stringify(fieldStates.value);
   const generation = searchGeneration;
   const controller = new AbortController();
   activeSearchController = controller;
@@ -643,7 +644,8 @@ async function useCandidate(candidate: SearchCandidate) {
       !controller.signal.aborted &&
       formOpen.value &&
       key === operationKey.value &&
-      JSON.stringify(form.value) === snapshot
+      JSON.stringify(form.value) === snapshot &&
+      JSON.stringify(fieldStates.value) === fieldStateSnapshot
     ) {
       activeSearchController = undefined;
       activeSearchKey = "";

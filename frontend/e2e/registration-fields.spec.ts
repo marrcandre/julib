@@ -48,6 +48,10 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
   };
   let enrichmentPayload: Record<string, unknown> | undefined;
   let registrationPayload: Record<string, unknown> | undefined;
+  let releaseEnrichment!: () => void;
+  const enrichmentGate = new Promise<void>((resolve) => {
+    releaseEnrichment = resolve;
+  });
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("/session"))
@@ -70,6 +74,7 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
       return route.fulfill({ json: [candidate] });
     if (url.pathname.endsWith("/search/enrich")) {
       enrichmentPayload = route.request().postDataJSON();
+      await enrichmentGate;
       return route.fulfill({ json: candidate });
     }
     if (url.pathname.endsWith("/registrations")) {
@@ -107,12 +112,18 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
   await expect(dialog.getByLabel("Categorias / Assuntos")).toHaveValue(
     "Ficção",
   );
-  await dialog.getByLabel("Título *", { exact: true }).fill("Título manual");
+  const title = dialog.getByLabel("Título *", { exact: true });
+  await title.fill("Título temporário");
+  await title.fill("Título sugerido");
+  releaseEnrichment();
+  await expect(
+    dialog.getByRole("button", { name: "Salvar", exact: true }),
+  ).toBeEnabled();
   await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
   await expect.poll(() => registrationPayload).toBeDefined();
 
   const savedBook = registrationPayload?.book as Record<string, unknown>;
-  expect(savedBook.title).toBe("Título manual");
+  expect(savedBook.title).toBe("Título sugerido");
   expect(savedBook.authors).toEqual(["Ada Lovelace", "Grace Hopper"]);
   expect(savedBook.subjects).toEqual(["Ficção"]);
   expect(savedBook.tag_ids).toEqual([7]);
