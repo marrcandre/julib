@@ -198,6 +198,16 @@ test("text candidates still use the shared enrichment endpoint when selected", a
 test("starting a new search cancels stale candidate enrichment", async ({
   page,
 }) => {
+  await page.addInitScript(() => {
+    const state = window as typeof window & { __searchAbortCount?: number };
+    state.__searchAbortCount = 0;
+    const NativeAbortController = window.AbortController;
+    window.AbortController = class extends NativeAbortController {
+      abort() {
+        state.__searchAbortCount = (state.__searchAbortCount || 0) + 1;
+      }
+    };
+  });
   const isbn = "9780261102217";
   let searchCalls = 0;
   let enrichCalls = 0;
@@ -271,6 +281,7 @@ test("starting a new search cancels stale candidate enrichment", async ({
       .getByRole("button", { name: "Buscar dados", exact: true })
       .click();
     await expect.poll(() => searchCalls).toBe(2);
+    await expect.poll(() => searchAbortCount(page)).toBeGreaterThan(0);
     await expect(
       dialog.getByText("Complementando dados e procurando capa…"),
     ).toHaveCount(0);
