@@ -64,6 +64,8 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
       });
     if (url.pathname.endsWith("/books"))
       return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/tags"))
+      return route.fulfill({ json: [{ id: 7, name: "Tag pessoal" }] });
     if (url.pathname.endsWith("/search"))
       return route.fulfill({ json: [candidate] });
     if (url.pathname.endsWith("/search/enrich")) {
@@ -85,6 +87,8 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
     .click();
   await page.getByRole("menuitem", { name: "Buscar livro" }).click();
   const dialog = page.getByRole("dialog");
+  await dialog.locator(".p-multiselect").click();
+  await page.getByRole("option", { name: "Tag pessoal" }).click();
   await dialog
     .getByRole("textbox", { name: "Buscar em APIs" })
     .fill("busca textual");
@@ -95,6 +99,7 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
   await expect.poll(() => enrichmentPayload).toBeDefined();
   expect(enrichmentPayload?.authors).toEqual(["Ada Lovelace", "Grace Hopper"]);
   expect(enrichmentPayload?.subjects).toEqual(["Ficção"]);
+  expect(enrichmentPayload?.tag_ids).toEqual([7]);
 
   await expect(
     dialog.getByLabel("Autores * (separe por ponto e vírgula)"),
@@ -110,7 +115,7 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
   expect(savedBook.title).toBe("Título manual");
   expect(savedBook.authors).toEqual(["Ada Lovelace", "Grace Hopper"]);
   expect(savedBook.subjects).toEqual(["Ficção"]);
-  expect(savedBook.tag_ids).toEqual([]);
+  expect(savedBook.tag_ids).toEqual([7]);
   expect(savedBook.provenance).toEqual({
     authors: provenance.authors,
     publisher: provenance.publisher,

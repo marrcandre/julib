@@ -127,3 +127,16 @@ it("normalizes compatibility characters when applying Unicode case folding", () 
   expect(normalizeAuthors(["ος", "οσ"])).toEqual(["ος"]);
   expect(normalizeAuthors(["Ꭰ", "ꭰ"])).toEqual(["Ꭰ"]);
 });
+
+it("normalizes author whitespace with the same Unicode set as Python", () => {
+  expect(normalizeAuthors(["Ada\u0085Lovelace", "Ada Lovelace"])).toEqual([
+    "Ada Lovelace",
+  ]);
+  expect(normalizeAuthors(["Ada\u001cLovelace", "Ada Lovelace"])).toEqual([
+    "Ada Lovelace",
+  ]);
+  expect(normalizeAuthors(["Ada\ufeffLovelace", "Ada Lovelace"])).toEqual([
+    "Ada\ufeffLovelace",
+    "Ada Lovelace",
+  ]);
+});

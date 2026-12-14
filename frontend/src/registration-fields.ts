@@ -350,6 +350,8 @@ export type RegistrationFieldStates = Record<
   RegistrationFieldState
 >;
 
+const PYTHON_WHITESPACE = /[\p{White_Space}\u001c-\u001f]+/gu;
+
 export function createFieldStates(): RegistrationFieldStates {
   return Object.fromEntries(
     metadataFields.map((field) => [field, { origin: "manual" }]),
@@ -474,7 +476,7 @@ export function normalizeAuthors(values: readonly string[] | string): string[] {
   const result: string[] = [];
   const seen = new Set<string>();
   for (const value of names) {
-    const name = value.trim().replace(/\s+/gu, " ");
+    const name = value.replace(PYTHON_WHITESPACE, " ").replace(/^ | $/g, "");
     const identity = casefold(name);
     if (!name || seen.has(identity)) continue;
     result.push(name);

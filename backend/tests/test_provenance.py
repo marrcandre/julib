@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 import pytest
+from django.core.exceptions import ValidationError as DjangoValidationError
 
 from library import media, services
 from library.models import Book, Library, Membership, Tag
@@ -198,6 +199,32 @@ def test_registration_rejects_unrecognized_provenance_source(client, member):
     )
 
     assert response.status_code != 200
+    assert Book.objects.count() == 0
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"source": []},
+        {"source": "google", "source_id": {}},
+        {"source": "google", "alternatives": 42},
+        {"source": "google", "record_type": "unknown"},
+    ],
+)
+def test_create_book_rejects_malformed_provenance_entries_directly(member, entry):
+    lib = Library.objects.create(name="Casa")
+
+    with pytest.raises(DjangoValidationError, match="Origem de dados inválida"):
+        services.create_book(
+            lib,
+            {
+                "title": "Livro",
+                "authors": ["Autor"],
+                "publisher": "Editora",
+                "provenance": {"publisher": entry},
+            },
+        )
+
     assert Book.objects.count() == 0
 
 

@@ -124,3 +124,23 @@ def test_book_edit_can_remove_external_cover_and_its_provenance(client, member):
     book.refresh_from_db()
     assert book.cover_url == ""
     assert "cover_url" not in book.provenance
+
+
+def test_book_edit_repairs_legacy_empty_cover_provenance(client, member):
+    lib = Library.objects.create(name="Casa")
+    Membership.objects.create(library=lib, user=member)
+    book = services.create_book(lib, {"title": "Livro", "authors": ["Autor"]})
+    Book.objects.filter(pk=book.pk).update(
+        provenance={"cover_url": {"source": "manual", "source_id": "", "url": ""}}
+    )
+
+    response = client.put(
+        f"/api/v1/books/{book.pk}",
+        {"title": "Título atualizado", "authors": ["Autor"], "cover_url": ""},
+        content_type="application/json",
+    )
+
+    assert response.status_code == 200, response.content
+    book.refresh_from_db()
+    assert book.title == "Título atualizado"
+    assert "cover_url" not in book.provenance

@@ -611,7 +611,7 @@ async function useCandidate(candidate: SearchCandidate) {
     subjectsText: candidateSubjects.join("\n"),
     source: candidate.source || "",
     source_id: candidate.source_id || "",
-    tag_ids: [],
+    tag_ids: [...form.value.tag_ids],
   };
   applyingExternalFields = true;
   form.value = {
