@@ -141,7 +141,6 @@ watch(catalogView, (view) => {
 });
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let loadVersion = 0;
-let selectionVersion = 0;
 const enriching = ref(false);
 const pendingRegistration = ref<Record<string, unknown> | null>(null);
 const operationKey = ref(crypto.randomUUID());
@@ -229,6 +228,7 @@ function cancelSearch() {
   activeSearchController = undefined;
   activeSearchKey = "";
   searching.value = false;
+  enriching.value = false;
 }
 watch(
   external,
@@ -321,6 +321,17 @@ const blank = () => ({
 const form = ref(blank()),
   newTag = ref(""),
   shareUrl = ref("");
+watch(
+  () => form.value.isbn,
+  (value, previous) => {
+    if (
+      activeSearchController &&
+      searchIdentity(value) !== searchIdentity(previous)
+    )
+      cancelSearch();
+  },
+  { flush: "sync" },
+);
 async function run(fn: () => Promise<void>) {
   error.value = "";
   busy.value = true;
@@ -484,7 +495,6 @@ async function refresh() {
 }
 function newBook() {
   cancelSearch();
-  ++selectionVersion;
   enriching.value = false;
   pendingRegistration.value = null;
   operationKey.value = crypto.randomUUID();
@@ -544,19 +554,29 @@ async function useCandidate(candidate: SearchCandidate) {
   if (!needsEnrichment) return;
   const key = operationKey.value;
   const snapshot = JSON.stringify(form.value);
-  const version = ++selectionVersion;
+  const generation = searchGeneration;
+  const controller = new AbortController();
+  activeSearchController = controller;
+  activeSearchKey = "";
   enriching.value = true;
   try {
-    const enriched = await post<SearchCandidate>("/search/enrich", {
-      ...form.value,
-      authors: (candidate.authors || []).filter(Boolean),
+    const enriched = await api<SearchCandidate>("/search/enrich", {
+      method: "POST",
+      body: JSON.stringify({
+        ...form.value,
+        authors: (candidate.authors || []).filter(Boolean),
+      }),
+      signal: controller.signal,
     });
     if (
+      generation === searchGeneration &&
+      !controller.signal.aborted &&
       formOpen.value &&
       key === operationKey.value &&
-      version === selectionVersion &&
       JSON.stringify(form.value) === snapshot
     ) {
+      activeSearchController = undefined;
+      activeSearchKey = "";
       form.value = {
         ...form.value,
         ...enriched,
@@ -566,14 +586,19 @@ async function useCandidate(candidate: SearchCandidate) {
     }
   } catch {
     if (
-      version === selectionVersion &&
+      generation === searchGeneration &&
+      !controller.signal.aborted &&
       formOpen.value &&
       key === operationKey.value
     )
       message.value =
         "Não foi possível complementar os dados. Confira o cadastro antes de salvar.";
   } finally {
-    if (version === selectionVersion) enriching.value = false;
+    if (generation === searchGeneration) {
+      activeSearchController = undefined;
+      activeSearchKey = "";
+      enriching.value = false;
+    }
   }
 }
 async function save() {

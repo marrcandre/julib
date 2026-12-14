@@ -58,6 +58,7 @@
 - [x] Implementar guard de geração/identidade mesmo que transporte ignore AbortSignal.
 - [x] Confirmar que consulta idêntica em andamento é coalescida/bloqueada antes de atingir provedores; não adicionar cache/banco sem medição.
 - [x] Executar testes direcionados de busca, câmera, API e build.
+- [ ] Revisão técnica independente aprova o ciclo compartilhado e os achados corrigidos.
 
 ### Task 3: T3 — Estado transitório por campo e proveniência
 

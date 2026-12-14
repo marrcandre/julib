@@ -195,6 +195,250 @@ test("text candidates still use the shared enrichment endpoint when selected", a
   );
 });
 
+test("starting a new search cancels stale candidate enrichment", async ({
+  page,
+}) => {
+  const isbn = "9780261102217";
+  let searchCalls = 0;
+  let enrichCalls = 0;
+  let enrichmentDelivered = false;
+  let releaseEnrichment = () => {};
+  const enrichmentGate = new Promise<void>((resolve) => {
+    releaseEnrichment = resolve;
+  });
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search/enrich")) {
+      enrichCalls += 1;
+      await enrichmentGate;
+      await route.fulfill({
+        json: {
+          title: "Resposta de enriquecimento obsoleta",
+          authors: ["Autor enriquecido"],
+          isbn,
+          source: "openlibrary",
+          source_id: "OL1M",
+        },
+      });
+      enrichmentDelivered = true;
+      return;
+    }
+    if (url.pathname.endsWith("/search")) {
+      searchCalls += 1;
+      return route.fulfill({
+        json:
+          url.searchParams.get("q") === "Busca textual"
+            ? [
+                {
+                  title: "Candidato original",
+                  authors: ["Autor original"],
+                  isbn,
+                  source: "openlibrary",
+                  source_id: "OL1M",
+                },
+              ]
+            : [],
+      });
+    }
+    return route.fulfill({ json: [] });
+  });
+  const dialog = await openSearchDialog(page);
+  try {
+    const search = dialog.getByRole("textbox", { name: "Buscar em APIs" });
+    await search.fill("Busca textual");
+    await dialog
+      .getByRole("button", { name: "Buscar dados", exact: true })
+      .click();
+    await dialog.getByRole("button", { name: /Candidato original/ }).click();
+    await expect.poll(() => enrichCalls).toBe(1);
+
+    await search.fill("9788570550156");
+    await dialog
+      .getByRole("button", { name: "Buscar dados", exact: true })
+      .click();
+    await expect.poll(() => searchCalls).toBe(2);
+    await expect(
+      dialog.getByText("Complementando dados e procurando capa…"),
+    ).toHaveCount(0);
+    releaseEnrichment();
+    await expect.poll(() => enrichmentDelivered).toBe(true);
+    await expect(dialog.getByLabel("Título *", { exact: true })).toHaveValue(
+      "Candidato original",
+    );
+  } finally {
+    releaseEnrichment();
+  }
+});
+
+test("ISBN changes away and back still invalidate pending enrichment", async ({
+  page,
+}) => {
+  const originalIsbn = "9780261102217";
+  let releaseEnrichment = () => {};
+  const enrichmentGate = new Promise<void>((resolve) => {
+    releaseEnrichment = resolve;
+  });
+  let enrichCalls = 0;
+  let enrichmentDelivered = false;
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search"))
+      return route.fulfill({
+        json: [
+          {
+            title: "Candidato original",
+            authors: ["Autor original"],
+            isbn: originalIsbn,
+            source: "openlibrary",
+            source_id: "OL1M",
+          },
+        ],
+      });
+    if (url.pathname.endsWith("/search/enrich")) {
+      enrichCalls += 1;
+      await enrichmentGate;
+      await route.fulfill({
+        json: {
+          title: "Resposta de enriquecimento obsoleta",
+          authors: ["Autor enriquecido"],
+          isbn: originalIsbn,
+          source: "openlibrary",
+          source_id: "OL1M",
+        },
+      });
+      enrichmentDelivered = true;
+      return;
+    }
+    return route.fulfill({ json: [] });
+  });
+  const dialog = await openSearchDialog(page);
+  try {
+    await dialog
+      .getByRole("textbox", { name: "Buscar em APIs" })
+      .fill("Busca textual");
+    await dialog
+      .getByRole("button", { name: "Buscar dados", exact: true })
+      .click();
+    await dialog.getByRole("button", { name: /Candidato original/ }).click();
+    await expect.poll(() => enrichCalls).toBe(1);
+
+    const isbn = dialog.getByLabel("ISBN", { exact: true });
+    await isbn.fill("9788570550156");
+    await isbn.fill(originalIsbn);
+    releaseEnrichment();
+    await expect.poll(() => enrichmentDelivered).toBe(true);
+    await expect(dialog.getByLabel("Título *", { exact: true })).toHaveValue(
+      "Candidato original",
+    );
+  } finally {
+    releaseEnrichment();
+  }
+});
+
+test("editing the form ISBN invalidates an in-flight ISBN search", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const state = window as typeof window & { __searchAbortCount?: number };
+    state.__searchAbortCount = 0;
+    const NativeAbortController = window.AbortController;
+    window.AbortController = class extends NativeAbortController {
+      abort() {
+        state.__searchAbortCount = (state.__searchAbortCount || 0) + 1;
+      }
+    };
+  });
+  const oldIsbn = "9780261102217";
+  let searchCalls = 0;
+  let responseDelivered = false;
+  let releaseSearch = () => {};
+  const searchGate = new Promise<void>((resolve) => {
+    releaseSearch = resolve;
+  });
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search")) {
+      searchCalls += 1;
+      await searchGate;
+      const result = route.fulfill({
+        json: [
+          {
+            title: "Resultado do ISBN anterior",
+            authors: ["Autor"],
+            isbn: oldIsbn,
+            source: "openlibrary",
+            source_id: "OL1M",
+          },
+        ],
+      });
+      responseDelivered = true;
+      return result;
+    }
+    return route.fulfill({ json: [] });
+  });
+  const dialog = await openSearchDialog(page);
+  try {
+    await dialog
+      .getByRole("textbox", { name: "Buscar em APIs" })
+      .fill(oldIsbn);
+    await dialog
+      .getByRole("button", { name: "Buscar dados", exact: true })
+      .click();
+    await expect.poll(() => searchCalls).toBe(1);
+    await dialog.getByLabel("ISBN", { exact: true }).fill("9788570550156");
+    expect(await searchAbortCount(page)).toBeGreaterThan(0);
+    releaseSearch();
+    await expect.poll(() => responseDelivered).toBe(true);
+    await expect(
+      dialog.getByRole("button", { name: /Resultado do ISBN anterior/ }),
+    ).toHaveCount(0);
+  } finally {
+    releaseSearch();
+  }
+});
+
 async function verifyFailedSearchRetainsIntent(
   page: Page,
   initialQuery: string,
