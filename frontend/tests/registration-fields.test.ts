@@ -140,3 +140,7 @@ it("normalizes author whitespace with the same Unicode set as Python", () => {
     "Ada Lovelace",
   ]);
 });
+
+it("keeps Python 15.1 unassigned characters distinct from newer lowercase mappings", () => {
+  expect(normalizeAuthors(["\uA7CB", "\u0264"])).toEqual(["\uA7CB", "\u0264"]);
+});
