@@ -1,11 +1,12 @@
 import re
 from datetime import date
 from typing import Any
+from urllib.parse import urlsplit
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
-from .metadata import normalize_subjects, validate_subjects
+from .metadata import PROVENANCE_FIELDS, normalize_authors, normalize_subjects, validate_subjects
 from .models import Book, Copy, Library, Location, Membership, Tag, User
 
 ISBN_WHITESPACE_PATTERN = (
@@ -136,30 +137,14 @@ def create_book(library: Library, data: dict[str, Any], book_id: int | None = No
     data = data.copy()
     if data.get("provenance") is None:
         data.pop("provenance", None)
-    if not set(data.get("provenance", {})) <= {
-        "title",
-        "authors",
-        "publisher",
-        "year",
-        "language",
-        "page_count",
-        "edition",
-        "cover_url",
-        "subtitle",
-        "description",
-        "subjects",
-    }:
-        raise ValidationError("Origem de dados inválida.")
     tags = data.pop("tag_ids", None)
     if "subjects" in data:
         validate_subjects(data["subjects"])
         data["subjects"] = normalize_subjects(data["subjects"])
-    if (
-        not data.get("title", "").strip()
-        or not data.get("authors")
-        or not all(str(a).strip() for a in data["authors"])
-    ):
+    data["authors"] = normalize_authors(data.get("authors"))
+    if not data.get("title", "").strip() or not data.get("authors"):
         raise ValidationError("Informe título e autor.")
+    validate_book_provenance(data)
     data["isbn"] = normalize_isbn(data.get("isbn", ""))
     if (
         Book.objects.filter(library=library, isbn=data["isbn"]).exclude(pk=book_id or 0).exists()
@@ -179,6 +164,43 @@ def create_book(library: Library, data: dict[str, Any], book_id: int | None = No
     if tag_objs is not None:
         book.tags.set(tag_objs)
     return book
+
+
+def validate_book_provenance(data: dict[str, Any]) -> None:
+    provenance = data.get("provenance", {})
+    if not isinstance(provenance, dict) or not set(provenance) <= PROVENANCE_FIELDS:
+        raise ValidationError("Origem de dados inválida.")
+    from .providers import PROVIDER_NAMES
+
+    sources = {*PROVIDER_NAMES, "manual"}
+    entry_fields = {"source", "source_id", "url", "alternatives", "record_type"}
+    for field, entry in provenance.items():
+        if not isinstance(entry, dict) or not set(entry) <= entry_fields:
+            raise ValidationError("Origem de dados inválida.")
+        if entry.get("source") not in sources:
+            raise ValidationError("Provedor de origem desconhecido.")
+        value = data.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()) or value == []:
+            raise ValidationError("Origem informada para um campo sem valor.")
+        url = entry.get("url", "")
+        if not isinstance(url, str):
+            raise ValidationError("URL de origem inválida.")
+        if url:
+            try:
+                parsed = urlsplit(url)
+                hostname = parsed.hostname
+                _ = parsed.port
+            except ValueError as exc:
+                raise ValidationError("URL de origem inválida.") from exc
+            if (
+                parsed.scheme.lower() != "https"
+                or not hostname
+                or parsed.username
+                or parsed.password
+            ):
+                raise ValidationError("URL de origem deve usar HTTPS.")
+            if field != "cover_url" or url != data.get("cover_url"):
+                raise ValidationError("URL de origem incompatível com o campo.")
 
 
 def edit_book(library: Library, book_id: int, data: dict[str, Any]) -> Book:
@@ -216,11 +238,14 @@ def edit_book(library: Library, book_id: int, data: dict[str, Any]) -> Book:
             origins["cover_url"] = {"source": "manual", "source_id": "", "url": data["cover_url"]}
         elif data.get("cover_url", "") != book.cover_url:
             data["cover_id"] = ""
-            origins["cover_url"] = {
-                "source": "manual",
-                "source_id": "",
-                "url": data.get("cover_url", ""),
-            }
+            if data.get("cover_url", ""):
+                origins["cover_url"] = {
+                    "source": "manual",
+                    "source_id": "",
+                    "url": data["cover_url"],
+                }
+            else:
+                origins.pop("cover_url", None)
         data["provenance"] = origins
         return create_book(library, data, book_id)
 

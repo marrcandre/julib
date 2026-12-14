@@ -35,6 +35,16 @@ import {
   normalizeIsbn,
   trimIsbnWhitespace,
 } from "../isbn";
+import {
+  createFieldStates,
+  fieldStatesFromExternalValues,
+  markFieldManual,
+  metadataFields,
+  normalizeAuthors,
+  provenanceForPayload,
+  type MetadataField,
+  type MetadataValue,
+} from "../registration-fields";
 import { useRoute, useRouter, onBeforeRouteLeave } from "vue-router";
 import {
   readCatalogQuery,
@@ -309,7 +319,6 @@ const blank = () => ({
   page_count: null as number | null,
   language: "",
   cover_url: "",
-  provenance: {} as Book["provenance"],
   metadata_attribution_name: "",
   metadata_attribution_url: "",
   attribution_name: "",
@@ -321,6 +330,21 @@ const blank = () => ({
 const form = ref(blank()),
   newTag = ref(""),
   shareUrl = ref("");
+const fieldStates = ref(createFieldStates());
+let applyingExternalFields = false;
+const metadataFormValue: Record<MetadataField, () => MetadataValue> = {
+  title: () => form.value.title,
+  subtitle: () => form.value.subtitle,
+  authors: () => form.value.authors,
+  publisher: () => form.value.publisher,
+  year: () => form.value.year,
+  language: () => form.value.language,
+  edition: () => form.value.edition,
+  page_count: () => form.value.page_count,
+  description: () => form.value.description,
+  subjects: () => form.value.subjectsText,
+  cover_url: () => form.value.cover_url,
+};
 watch(
   () => form.value.isbn,
   (value, previous) => {
@@ -332,6 +356,34 @@ watch(
   },
   { flush: "sync" },
 );
+watch(
+  () => metadataFields.map((field) => metadataFormValue[field]()),
+  (values, previous) => {
+    if (applyingExternalFields) return;
+    metadataFields.forEach((field, index) => {
+      if (values[index] !== previous[index])
+        fieldStates.value[field] = markFieldManual(fieldStates.value[field]);
+    });
+  },
+  { flush: "sync" },
+);
+function currentMetadataValues(): Record<MetadataField, MetadataValue> {
+  return Object.fromEntries(
+    metadataFields.map((field) => [field, metadataFormValue[field]()]),
+  ) as Record<MetadataField, MetadataValue>;
+}
+function bibliographicPayload() {
+  const { subjectsText, ...bookData } = form.value;
+  return {
+    ...bookData,
+    subjects: subjectsText
+      .split(/\r?\n/)
+      .map((subject) => subject.trim())
+      .filter(Boolean),
+    authors: normalizeAuthors(form.value.authors),
+    provenance: provenanceForPayload(fieldStates.value),
+  };
+}
 async function run(fn: () => Promise<void>) {
   error.value = "";
   busy.value = true;
@@ -398,8 +450,10 @@ function catalogState() {
 }
 const catalogUrl = computed(
   () =>
-    router.resolve({ path: libraryBooksPath.value, query: catalogQuery(catalogState()) })
-      .fullPath,
+    router.resolve({
+      path: libraryBooksPath.value,
+      query: catalogQuery(catalogState()),
+    }).fullPath,
 );
 function bookLink(book: Book) {
   return {
@@ -499,6 +553,7 @@ function newBook() {
   pendingRegistration.value = null;
   operationKey.value = crypto.randomUUID();
   registrationTarget.value = scope.value;
+  fieldStates.value = createFieldStates();
   form.value = blank();
   candidates.value = [];
   formOpen.value = true;
@@ -542,14 +597,32 @@ async function find() {
 async function useCandidate(candidate: SearchCandidate) {
   const needsEnrichment = candidatesNeedEnrichment.value;
   cancelSearch();
-  form.value = {
+  const candidateData = { ...candidate };
+  delete candidateData.provenance;
+  const candidateAuthors = normalizeAuthors(candidateData.authors || []);
+  const candidateSubjects = candidateData.subjects || [];
+  delete candidateData.authors;
+  delete candidateData.subjects;
+  const candidateIdentity = searchIdentity(candidate.isbn || external.value);
+  const nextForm = {
     ...blank(),
-    ...candidate,
-    authors: (candidate.authors || []).join("; "),
+    ...candidateData,
+    authors: candidateAuthors.join("; "),
+    subjectsText: candidateSubjects.join("\n"),
     source: candidate.source || "",
     source_id: candidate.source_id || "",
     tag_ids: [],
   };
+  applyingExternalFields = true;
+  form.value = {
+    ...nextForm,
+  };
+  applyingExternalFields = false;
+  fieldStates.value = fieldStatesFromExternalValues(
+    candidate.provenance,
+    candidateIdentity,
+    currentMetadataValues(),
+  );
   candidates.value = [];
   if (!needsEnrichment) return;
   const key = operationKey.value;
@@ -562,10 +635,7 @@ async function useCandidate(candidate: SearchCandidate) {
   try {
     const enriched = await api<SearchCandidate>("/search/enrich", {
       method: "POST",
-      body: JSON.stringify({
-        ...form.value,
-        authors: (candidate.authors || []).filter(Boolean),
-      }),
+      body: JSON.stringify(bibliographicPayload()),
       signal: controller.signal,
     });
     if (
@@ -577,12 +647,34 @@ async function useCandidate(candidate: SearchCandidate) {
     ) {
       activeSearchController = undefined;
       activeSearchKey = "";
-      form.value = {
+      const enrichedData = { ...enriched };
+      delete enrichedData.provenance;
+      const enrichedSubjects = enrichedData.subjects?.length
+        ? enrichedData.subjects
+        : candidateSubjects;
+      const enrichedAuthors = normalizeAuthors(
+        enrichedData.authors?.length
+          ? enrichedData.authors
+          : candidate.authors || [],
+      );
+      delete enrichedData.subjects;
+      delete enrichedData.authors;
+      const nextForm = {
         ...form.value,
-        ...enriched,
-        authors: (enriched.authors || candidate.authors || []).join("; "),
-        provenance: enriched.provenance || form.value.provenance,
+        ...enrichedData,
+        authors: enrichedAuthors.join("; "),
+        subjectsText: enrichedSubjects.join("\n"),
       };
+      applyingExternalFields = true;
+      form.value = {
+        ...nextForm,
+      };
+      applyingExternalFields = false;
+      fieldStates.value = fieldStatesFromExternalValues(
+        enriched.provenance,
+        candidateIdentity,
+        currentMetadataValues(),
+      );
     }
   } catch {
     if (
@@ -604,18 +696,7 @@ async function useCandidate(candidate: SearchCandidate) {
 async function save() {
   if (enriching.value) return;
   await run(async () => {
-    const { subjectsText, ...bookData } = form.value;
-    const payload = {
-      ...bookData,
-      subjects: subjectsText
-        .split(/\r?\n/)
-        .map((subject) => subject.trim())
-        .filter(Boolean),
-      authors: form.value.authors
-        .split(";")
-        .map((a) => a.trim())
-        .filter(Boolean),
-    };
+    const payload = bibliographicPayload();
     if (!pendingRegistration.value) {
       let existing: Book | undefined;
       if (form.value.isbn) {
@@ -665,6 +746,7 @@ async function save() {
         ? "Livro adicionado aos desejados."
         : "Exemplar cadastrado.";
     if (camera.value) {
+      fieldStates.value = createFieldStates();
       form.value = blank();
       scanLocked = false;
     } else formOpen.value = false;
@@ -1171,15 +1253,17 @@ onUnmounted(() => {
           v-model="form.description"
           maxlength="20000"
           rows="7"
-      /></label>
+        />
+      </label>
       <label
         >Categorias / Assuntos<textarea
           v-model="form.subjectsText"
           maxlength="10049"
           rows="4"
-      /><small class="muted"
+        /><small class="muted"
           >Um assunto por linha, até 50 assuntos com 200 caracteres cada.</small
-      ></label>
+        ></label
+      >
       <div class="row">
         <label>ISBN<InputText v-model="form.isbn" /></label
         ><label>Editora<InputText v-model="form.publisher" /></label>

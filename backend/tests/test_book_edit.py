@@ -92,3 +92,35 @@ def test_book_edit_cover_isolation_and_manual_url(client, member, monkeypatch):
     assert response.status_code == 200
     book.refresh_from_db()
     assert book.cover_id == "" and book.cover_url == "https://example.com/manual.jpg"
+
+
+def test_book_edit_can_remove_external_cover_and_its_provenance(client, member):
+    lib = Library.objects.create(name="Casa")
+    Membership.objects.create(library=lib, user=member)
+    cover_url = "https://covers.openlibrary.org/b/id/123-M.jpg"
+    book = services.create_book(
+        lib,
+        {
+            "title": "Livro",
+            "authors": ["Autor"],
+            "cover_url": cover_url,
+            "provenance": {
+                "cover_url": {
+                    "source": "openlibrary",
+                    "source_id": "123",
+                    "url": cover_url,
+                },
+            },
+        },
+    )
+
+    response = client.put(
+        f"/api/v1/books/{book.pk}",
+        {"title": "Livro", "authors": ["Autor"], "cover_url": ""},
+        content_type="application/json",
+    )
+
+    assert response.status_code == 200, response.content
+    book.refresh_from_db()
+    assert book.cover_url == ""
+    assert "cover_url" not in book.provenance

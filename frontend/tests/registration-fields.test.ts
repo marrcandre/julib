@@ -1,0 +1,129 @@
+import { expect, it } from "vitest";
+import {
+  acceptSuggestion,
+  createFieldStates,
+  fieldStatesFromExternalValues,
+  invalidateFieldIdentity,
+  markFieldManual,
+  normalizeAuthors,
+  provenanceForPayload,
+  rejectSuggestion,
+  restorePrevious,
+  stageSuggestion,
+} from "../src/registration-fields";
+
+const google = {
+  source: "google",
+  source_id: "volume-1",
+  url: "",
+  alternatives: [],
+  record_type: null,
+};
+
+it("starts with manual fields and carries only attributed external fields", () => {
+  const states = createFieldStates();
+  expect(states.title.origin).toBe("manual");
+  states.title = {
+    origin: "external",
+    provenance: google,
+    identity: "isbn:9780261102217",
+  };
+
+  expect(provenanceForPayload(states)).toEqual({ title: google });
+});
+
+it("tracks external fields even when a provider omitted field provenance", () => {
+  const states = fieldStatesFromExternalValues({}, "isbn:9780261102217", {
+    title: "Resultado externo",
+    publisher: "",
+  });
+
+  expect(states.title).toEqual({
+    origin: "external",
+    identity: "isbn:9780261102217",
+  });
+  expect(states.publisher.origin).toBe("manual");
+});
+
+it("stages a conflicting external suggestion without changing the current value", () => {
+  const state = stageSuggestion(createFieldStates().title, {
+    value: "Título externo",
+    provenance: google,
+    identity: "isbn:9780261102217",
+  });
+
+  expect(state.origin).toBe("manual");
+  expect(state.suggestion?.value).toBe("Título externo");
+  expect(
+    provenanceForPayload({ ...createFieldStates(), title: state }),
+  ).toEqual({});
+});
+
+it("accepts, restores, or rejects a suggestion without merging values", () => {
+  const pending = stageSuggestion(createFieldStates().title, {
+    value: "Título externo",
+    provenance: google,
+    identity: "isbn:9780261102217",
+  });
+  const accepted = acceptSuggestion(pending, "Título manual");
+
+  expect(accepted.value).toBe("Título externo");
+  expect(accepted.state.origin).toBe("external");
+  expect(accepted.state.previous?.value).toBe("Título manual");
+  expect(accepted.state.manualBaseline).toBe("Título manual");
+
+  const undone = restorePrevious(accepted.state);
+  expect(undone.value).toBe("Título manual");
+  expect(undone.state.origin).toBe("manual");
+
+  expect(rejectSuggestion(pending).suggestion).toBeUndefined();
+});
+
+it("manual edits remove external provenance while retaining the current value", () => {
+  const external = {
+    origin: "external" as const,
+    provenance: google,
+    identity: "isbn:9780261102217",
+    manualBaseline: "Antes",
+  };
+
+  const state = markFieldManual(external);
+  expect(state).toEqual({ origin: "manual" });
+  expect(
+    provenanceForPayload({ ...createFieldStates(), title: state }),
+  ).toEqual({});
+});
+
+it("restores a manual baseline when an external field identity is invalidated", () => {
+  const external = {
+    origin: "external" as const,
+    provenance: google,
+    identity: "isbn:9780261102217",
+    manualBaseline: "Título manual",
+  };
+
+  expect(invalidateFieldIdentity(external, "Título externo", "")).toEqual({
+    state: { origin: "manual" },
+    value: "Título manual",
+  });
+});
+
+it("normalizes duplicate authors by whitespace and case, preserving first spelling", () => {
+  expect(
+    normalizeAuthors([
+      "  Ada   Lovelace ",
+      "ada lovelace",
+      " GRACE HOPPER ",
+      "Grace   Hopper",
+      "Straße",
+      "STRASSE",
+    ]),
+  ).toEqual(["Ada Lovelace", "GRACE HOPPER", "Straße"]);
+});
+
+it("normalizes compatibility characters when applying Unicode case folding", () => {
+  expect(normalizeAuthors(["oﬃce", "office"])).toEqual(["oﬃce"]);
+  expect(normalizeAuthors(["µ", "μ"])).toEqual(["µ"]);
+  expect(normalizeAuthors(["ος", "οσ"])).toEqual(["ος"]);
+  expect(normalizeAuthors(["Ꭰ", "ꭰ"])).toEqual(["Ꭰ"]);
+});
