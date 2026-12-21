@@ -162,7 +162,14 @@ def test_registration_rejects_misassigned_or_insecure_provenance_urls(client, me
     assert Book.objects.count() == 0
 
 
-@pytest.mark.parametrize("malformed_url", ["https://[", "https://example.com:bad/cover.jpg"])
+@pytest.mark.parametrize(
+    "malformed_url",
+    [
+        "https://[",
+        "https://example.com:bad/cover.jpg",
+        "https://exa mple.com/capa.jpg",
+    ],
+)
 def test_registration_returns_validation_error_for_malformed_provenance_url(
     client, member, malformed_url
 ):
@@ -185,6 +192,23 @@ def test_registration_returns_validation_error_for_malformed_provenance_url(
 
     assert response.status_code in [400, 422]
     assert Book.objects.count() == 0
+
+
+def test_book_provenance_validation_rejects_malformed_https_hostname():
+    malformed_url = "https://exa mple.com/capa.jpg"
+
+    with pytest.raises(DjangoValidationError):
+        services.validate_book_provenance(
+            {
+                "cover_url": malformed_url,
+                "provenance": {
+                    "cover_url": {
+                        "source": "openlibrary",
+                        "url": malformed_url,
+                    },
+                },
+            }
+        )
 
 
 def test_registration_rejects_unrecognized_provenance_source(client, member):

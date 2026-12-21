@@ -4,6 +4,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from django.core.exceptions import ValidationError
+from django.core.validators import URLValidator
 from django.db import transaction
 
 from .metadata import PROVENANCE_FIELDS, normalize_authors, normalize_subjects, validate_subjects
@@ -16,6 +17,7 @@ ISBN_SEPARATORS = re.compile(f"[{ISBN_WHITESPACE_PATTERN}-]")
 ISBN_WHITESPACE_EDGES = re.compile(f"^[{ISBN_WHITESPACE_PATTERN}]+|[{ISBN_WHITESPACE_PATTERN}]+$")
 
 LAST_ADMIN_ERROR = "A biblioteca precisa manter pelo menos um administrador."
+HTTPS_URL_VALIDATOR = URLValidator(schemes=["https"])
 
 
 @transaction.atomic
@@ -192,10 +194,11 @@ def validate_book_provenance(data: dict[str, Any]) -> None:
             raise ValidationError("URL de origem inválida.")
         if url:
             try:
+                HTTPS_URL_VALIDATOR(url)
                 parsed = urlsplit(url)
                 hostname = parsed.hostname
                 _ = parsed.port
-            except ValueError as exc:
+            except (ValidationError, ValueError) as exc:
                 raise ValidationError("URL de origem inválida.") from exc
             if (
                 parsed.scheme.lower() != "https"
