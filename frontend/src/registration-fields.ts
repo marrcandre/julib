@@ -63,21 +63,18 @@ export function reviewCandidateFields(
     if (
       suggestedValue === undefined ||
       suggestedValue === null ||
-      (typeof suggestedValue === "string" && !suggestedValue.trim())
+      (typeof suggestedValue === "string" && !normalizedText(suggestedValue))
     )
       continue;
 
     const currentValue = currentValues[field];
-    if (currentValue === suggestedValue) continue;
+    if (metadataValuesEquivalent(field, currentValue, suggestedValue)) continue;
     const suggestion: PendingFieldSuggestion = {
       value: suggestedValue,
       ...(provenance[field] ? { provenance: provenance[field] } : {}),
       identity,
     };
-    const currentIsEmpty =
-      currentValue === undefined ||
-      currentValue === null ||
-      (typeof currentValue === "string" && !currentValue.trim());
+    const currentIsEmpty = isEmptyMetadataValue(currentValue);
     if (currentIsEmpty) {
       const accepted = acceptSuggestion(
         stageSuggestion(states[field], suggestion),
@@ -93,6 +90,92 @@ export function reviewCandidateFields(
 }
 
 const PYTHON_WHITESPACE = /[\p{White_Space}\u001c-\u001f]+/gu;
+
+function normalizedText(value: string): string {
+  return value.normalize("NFC").replace(PYTHON_WHITESPACE, " ").trim();
+}
+
+function normalizedDescription(value: string): string {
+  return value
+    .normalize("NFC")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n[^\S\n]*\n+/gu, "\n\n")
+    .split("\n\n")
+    .map(normalizedText)
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function normalizedAuthorKeys(value: string): string[] {
+  return normalizeAuthors(value.normalize("NFC")).map((name) =>
+    pythonCasefold(name.normalize("NFC")),
+  );
+}
+
+function normalizedSubjectKeys(value: string): string[] {
+  return [
+    ...new Set(
+      value
+        .normalize("NFC")
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map(normalizedText)
+        .filter(Boolean)
+        .map(pythonCasefold),
+    ),
+  ].sort();
+}
+
+function normalizedInteger(value: MetadataValue): number | undefined {
+  if (typeof value === "number")
+    return Number.isSafeInteger(value) ? value : undefined;
+  if (typeof value !== "string") return undefined;
+  const normalized = normalizedText(value);
+  if (!normalized) return undefined;
+  const parsed = Number(normalized);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function isEmptyMetadataValue(value: MetadataValue | undefined): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === "string" && !normalizedText(value))
+  );
+}
+
+function metadataValuesEquivalent(
+  field: MetadataField,
+  current: MetadataValue | undefined,
+  suggested: MetadataValue,
+): boolean {
+  if (field === "page_count") {
+    const currentInteger = normalizedInteger(current ?? null);
+    const suggestedInteger = normalizedInteger(suggested);
+    if (currentInteger !== undefined && suggestedInteger !== undefined)
+      return currentInteger === suggestedInteger;
+  }
+  if (typeof current !== "string" || typeof suggested !== "string")
+    return current === suggested;
+  switch (field) {
+    case "authors":
+      return (
+        JSON.stringify(normalizedAuthorKeys(current)) ===
+        JSON.stringify(normalizedAuthorKeys(suggested))
+      );
+    case "description":
+      return (
+        normalizedDescription(current) === normalizedDescription(suggested)
+      );
+    case "subjects":
+      return (
+        JSON.stringify(normalizedSubjectKeys(current)) ===
+        JSON.stringify(normalizedSubjectKeys(suggested))
+      );
+    default:
+      return normalizedText(current) === normalizedText(suggested);
+  }
+}
 
 export function createFieldStates(): RegistrationFieldStates {
   return Object.fromEntries(

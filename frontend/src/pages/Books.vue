@@ -736,7 +736,14 @@ async function searchMetadata() {
   metadataReviewStatus.value = "Buscando metadados para este ISBN…";
   candidates.value = [];
   error.value = "";
-  await find(identity);
+  const result = await find(identity);
+  if (result === "cancelled") {
+    if (metadataReviewIdentity.value === identity && metadataReviewMode.value)
+      metadataReviewStatus.value =
+        "Busca cancelada. Seus dados manuais foram mantidos.";
+    return;
+  }
+  if (result === "coalesced") return;
   if (metadataReviewIdentity.value !== identity || !metadataReviewMode.value)
     return;
   metadataReviewStatus.value = error.value
@@ -751,14 +758,17 @@ async function findExternal() {
   metadataReviewStatus.value = "";
   await find();
 }
-async function find(queryValue = external.value) {
+async function find(
+  queryValue = external.value,
+): Promise<"completed" | "cancelled" | "coalesced"> {
   const query = trimIsbnWhitespace(queryValue);
   const rawIsbn = query.toLowerCase().startsWith("isbn:")
     ? trimIsbnWhitespace(query.slice(5))
     : query;
   const needsEnrichment = normalizeIsbn(rawIsbn) === null;
   const identity = searchIdentity(queryValue);
-  if (activeSearchController && activeSearchKey === identity) return;
+  if (activeSearchController && activeSearchKey === identity)
+    return "coalesced";
   cancelSearch();
   const generation = searchGeneration;
   const controller = new AbortController();
@@ -766,19 +776,23 @@ async function find(queryValue = external.value) {
   activeSearchKey = identity;
   searching.value = true;
   error.value = "";
+  let result: "completed" | "cancelled" = "cancelled";
   try {
     const results = await api<SearchCandidate[]>(
       "/search?q=" + encodeURIComponent(queryValue),
       { signal: controller.signal },
     );
-    if (generation !== searchGeneration || !formOpen.value) return;
+    if (generation !== searchGeneration || !formOpen.value) return "cancelled";
     candidates.value = results;
     candidatesNeedEnrichment.value = needsEnrichment;
     if (!candidates.value.length)
       message.value = "Nenhum resultado. Você pode cadastrar manualmente.";
+    result = "completed";
   } catch (e) {
-    if (generation !== searchGeneration || controller.signal.aborted) return;
+    if (generation !== searchGeneration || controller.signal.aborted)
+      return "cancelled";
     error.value = (e as Error).message;
+    result = "completed";
   } finally {
     if (generation === searchGeneration) {
       activeSearchController = undefined;
@@ -786,6 +800,7 @@ async function find(queryValue = external.value) {
       searching.value = false;
     }
   }
+  return result;
 }
 async function useCandidate(candidate: SearchCandidate) {
   if (metadataReviewMode.value) {

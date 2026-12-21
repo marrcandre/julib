@@ -148,6 +148,70 @@ it("clears an older pending suggestion when the next candidate omits or matches 
   expect(omittedReview.values.title).toBe("Meu título");
 });
 
+it("compares candidate fields after their own normalization without changing manual values", () => {
+  const manual = {
+    title: "Meu  Cafe\u0301",
+    description: "Primeiro parágrafo\ncontinua.\n\nSegundo  parágrafo.",
+    authors: "Ana SILVA; Bea Costa",
+    subjects: "Fantasia\n História ",
+    page_count: 320,
+  };
+  const equivalent = reviewCandidateFields(
+    manual,
+    createFieldStates(),
+    {
+      title: "Meu Café",
+      description: " Primeiro parágrafo continua.\r\n\r\nSegundo parágrafo. ",
+      authors: "Ana Silva; Bea Costa",
+      subjects: "história\nfantasia\nFANTASIA",
+      page_count: "320",
+    },
+    {},
+    "isbn:9780261102217",
+  );
+
+  expect(equivalent.values).toEqual(manual);
+  for (const field of [
+    "title",
+    "description",
+    "authors",
+    "subjects",
+    "page_count",
+  ] as const) {
+    expect(equivalent.states[field].suggestion).toBeUndefined();
+  }
+  expect(provenanceForPayload(equivalent.states)).toEqual({});
+
+  const divergent = reviewCandidateFields(
+    manual,
+    equivalent.states,
+    {
+      authors: "Bea Costa; Ana Silva",
+      subjects: "Fantasia\nAventura",
+      description: "Primeiro parágrafo continua. Segundo parágrafo.",
+      page_count: 321,
+    },
+    {
+      authors: google,
+      subjects: google,
+      description: google,
+      page_count: google,
+    },
+    "isbn:9780261102217",
+  );
+  expect(divergent.values).toEqual(manual);
+  expect(divergent.states.authors.suggestion?.value).toBe(
+    "Bea Costa; Ana Silva",
+  );
+  expect(divergent.states.subjects.suggestion?.value).toBe(
+    "Fantasia\nAventura",
+  );
+  expect(divergent.states.description.suggestion?.value).toBe(
+    "Primeiro parágrafo continua. Segundo parágrafo.",
+  );
+  expect(divergent.states.page_count.suggestion?.value).toBe(321);
+});
+
 it("accepts, restores, or rejects a suggestion without merging values", () => {
   const pending = stageSuggestion(createFieldStates().title, {
     value: "Título externo",

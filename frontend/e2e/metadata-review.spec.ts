@@ -266,6 +266,65 @@ test("search errors leave manual metadata intact and report a status", async ({
   expect(calls.uploads).toBe(0);
 });
 
+test("a canceled metadata search does not announce an empty result", async ({
+  page,
+}) => {
+  let releaseSearch = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseSearch = resolve;
+  });
+  let searchCalls = 0;
+  await page.route("**/api/v1/**", async (route: Route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search")) {
+      searchCalls += 1;
+      await gate;
+      try {
+        return await route.fulfill({ json: [] });
+      } catch {
+        return;
+      }
+    }
+    return route.fulfill({ json: [] });
+  });
+
+  const dialog = await openRegistration(page);
+  try {
+    await dialog.getByLabel("ISBN", { exact: true }).fill(isbn);
+    await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+    await expect.poll(() => searchCalls).toBe(1);
+    await expect(dialog.getByRole("status")).toContainText(
+      "Buscando metadados",
+    );
+
+    await dialog
+      .getByLabel("Buscar em APIs", { exact: true })
+      .fill("outra busca");
+
+    await expect(dialog.getByRole("status")).toContainText("Busca cancelada");
+    await expect(dialog.getByRole("status")).not.toContainText(
+      "Nenhum resultado",
+    );
+    expect(searchCalls).toBe(1);
+  } finally {
+    releaseSearch();
+  }
+});
+
 test("timeout errors preserve the manual form and do not create a pending registration", async ({
   page,
 }) => {
