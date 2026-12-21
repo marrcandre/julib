@@ -90,12 +90,12 @@
 
 **Interfaces:** chave de `sessionStorage` versionada e delimitada por usuário/biblioteca; envelope contém só IDs de contexto, chave UUID e JSON exato de `RegistrationIn`. Persistir e validar antes do POST. Exibir pendência depois de reload, sem retry automático; ação explícita repete body e chave idênticos.
 
-- [ ] Testar sucesso, falha final sem gravação, 5xx, timeout, desconexão, commit com resposta perdida, reload durante request e recuperação posterior.
-- [ ] Testar fechar/reabrir formulário, ausência de retry automático, payload/chave idênticos, nenhum duplicado, bloqueio de edição/lookup e uso do restante do app.
-- [ ] Testar user/library/logout/switch, storage indisponível, versão inválida/corrupta, tombstone/fingerprint conflict/recibo indisponível.
-- [ ] Reconciliar ISBN equivalente, formatação, identidade diferente, ISBN vazio/inválido/incompleto, trocas sucessivas, busca/save e resposta antiga. Preservar edições manuais e capas manuais; descartar sugestões antigas.
-- [ ] Não limpar em resultado desconhecido ou genericamente por status <500. Conflito/tombstone/recibo suspeito impede chave nova e exige conferência do catálogo; storage indisponível impede o primeiro POST.
-- [ ] Executar testes backend/frontend e E2E isolado; provar nenhuma gravação/upload antes de confirmação.
+- [x] Testar sucesso, falha final sem gravação, 5xx, timeout, desconexão, commit com resposta perdida, reload durante request e recuperação posterior.
+- [x] Testar fechar/reabrir formulário, ausência de retry automático, payload/chave idênticos, nenhum duplicado, bloqueio de edição/lookup e uso do restante do app.
+- [x] Testar user/library/logout/switch, storage indisponível, versão inválida/corrupta, tombstone/fingerprint conflict/recibo indisponível.
+- [x] Reconciliar ISBN equivalente, formatação, identidade diferente, ISBN vazio/inválido/incompleto, trocas sucessivas, busca/save e resposta antiga. Preservar edições manuais e capas manuais; descartar sugestões antigas.
+- [x] Não limpar em resultado desconhecido ou genericamente por status <500. Conflito/tombstone/recibo suspeito impede chave nova e exige conferência do catálogo; storage indisponível impede o primeiro POST.
+- [x] Executar testes backend/frontend e E2E isolado; provar nenhuma gravação/upload antes de confirmação. Revisão independente final aprovada de `4f62a94..84e8564`, sem achados pendentes.
 
 ### Task 6: T6 — Regressões, revisão e documentação
 
