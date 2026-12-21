@@ -80,7 +80,7 @@ it("persists reconciliation separately and associates it with the operation key"
   const storage = memoryStorage();
   const envelope = createRegistrationEnvelope(context, registration)!;
   expect(writeRegistrationOutbox(storage, context, envelope)).toBe("stored");
-  expect(markRegistrationReconciliation(storage, context, envelope.key)).toBe(
+  expect(markRegistrationReconciliation(storage, context, envelope)).toBe(
     "stored",
   );
   expect(readRegistrationReconciliation(storage, context)).toEqual({
@@ -96,7 +96,7 @@ it("persists reconciliation separately and associates it with the operation key"
   });
 });
 
-it("quarantines the pending envelope if the reconciliation marker cannot be written", () => {
+it("preserves the exact envelope and blocks POST if the attempt marker cannot be written", () => {
   const base = memoryStorage();
   const envelope = createRegistrationEnvelope(context, registration)!;
   const markerKey = registrationReconciliationKey(context);
@@ -111,21 +111,24 @@ it("quarantines the pending envelope if the reconciliation marker cannot be writ
   };
   expect(writeRegistrationOutbox(storage, context, envelope)).toBe("stored");
 
-  expect(markRegistrationReconciliation(storage, context, envelope.key)).toBe(
-    "quarantined",
+  expect(markRegistrationReconciliation(storage, context, envelope)).toBe(
+    "unavailable",
   );
-  expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "invalid" });
+  expect(readRegistrationOutbox(storage, context)).toEqual({
+    kind: "valid",
+    envelope,
+  });
   expect(readRegistrationReconciliation(storage, context)).toEqual({
     kind: "empty",
   });
-  expect(base.getItem(outboxKey)).not.toBe(JSON.stringify(envelope));
+  expect(base.getItem(outboxKey)).toBe(JSON.stringify(envelope));
 });
 
 it("retains a reconciliation marker when removing the envelope fails", () => {
   const base = memoryStorage();
   const envelope = createRegistrationEnvelope(context, registration)!;
   expect(writeRegistrationOutbox(base, context, envelope)).toBe("stored");
-  expect(markRegistrationReconciliation(base, context, envelope.key)).toBe(
+  expect(markRegistrationReconciliation(base, context, envelope)).toBe(
     "stored",
   );
   const storage: RegistrationOutboxStorage = {
@@ -153,7 +156,7 @@ it("keeps reconciliation blocked across reload when marker removal fails", () =>
   const base = memoryStorage();
   const envelope = createRegistrationEnvelope(context, registration)!;
   expect(writeRegistrationOutbox(base, context, envelope)).toBe("stored");
-  expect(markRegistrationReconciliation(base, context, envelope.key)).toBe(
+  expect(markRegistrationReconciliation(base, context, envelope)).toBe(
     "stored",
   );
   const storage: RegistrationOutboxStorage = {
@@ -171,6 +174,36 @@ it("keeps reconciliation blocked across reload when marker removal fails", () =>
   expect(readRegistrationReconciliation(base, context)).toEqual({
     kind: "marked",
     key: envelope.key,
+  });
+});
+
+it("does not clear a replacement envelope when an older request completes", () => {
+  const storage = memoryStorage();
+  const first = createRegistrationEnvelope(context, registration)!;
+  expect(writeRegistrationOutbox(storage, context, first)).toBe("stored");
+  expect(markRegistrationReconciliation(storage, context, first)).toBe(
+    "stored",
+  );
+  expect(clearRegistrationOutbox(storage, context, first.key)).toBe(true);
+
+  const replacement = createRegistrationEnvelope(context, {
+    ...registration,
+    key: "123e4567-e89b-42d3-a456-426614174001",
+    book: { ...registration.book, title: "Cadastro substituto" },
+  })!;
+  expect(writeRegistrationOutbox(storage, context, replacement)).toBe("stored");
+  expect(markRegistrationReconciliation(storage, context, replacement)).toBe(
+    "stored",
+  );
+
+  expect(clearRegistrationOutbox(storage, context, first.key)).toBe(false);
+  expect(readRegistrationOutbox(storage, context)).toEqual({
+    kind: "valid",
+    envelope: replacement,
+  });
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "marked",
+    key: replacement.key,
   });
 });
 

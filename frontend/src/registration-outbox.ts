@@ -22,7 +22,6 @@ export type RegistrationReconciliationRead =
   | { kind: "unavailable" };
 export type RegistrationReconciliationWrite =
   | "stored"
-  | "quarantined"
   | "invalid"
   | "unavailable";
 export type RegistrationOutboxStorage = Pick<
@@ -96,35 +95,57 @@ export function registrationReconciliationKey(
 export function markRegistrationReconciliation(
   storage: RegistrationOutboxStorage | null,
   context: RegistrationContext,
-  key: string,
+  envelope: RegistrationEnvelope,
 ): RegistrationReconciliationWrite {
   if (!storage) return "unavailable";
   if (
     !validId(context.userId) ||
     !validId(context.libraryId) ||
-    !uuidPattern.test(key)
+    !validEnvelope(envelope, context)
   )
     return "invalid";
+  const current = readRegistrationOutbox(storage, context);
+  if (current.kind === "unavailable") return "unavailable";
+  if (
+    current.kind !== "valid" ||
+    JSON.stringify(current.envelope) !== JSON.stringify(envelope)
+  )
+    return "invalid";
+  const existingMarker = readRegistrationReconciliation(storage, context);
+  if (existingMarker.kind === "unavailable") return "unavailable";
+  if (existingMarker.kind !== "empty") return "invalid";
   try {
     storage.setItem(
       registrationReconciliationKey(context),
-      JSON.stringify({ version: 1, key }),
+      JSON.stringify({ version: 1, key: envelope.key }),
     );
     const saved = readRegistrationReconciliation(storage, context);
-    if (saved.kind === "marked" && saved.key === key) return "stored";
-  } catch {
-    // Fall through to an invalid outbox value, which blocks replay after reload.
-  }
-  try {
-    storage.setItem(
-      registrationOutboxKey(context),
-      JSON.stringify({ version: 1, reconciliation_required: true, key }),
-    );
-    return readRegistrationOutbox(storage, context).kind === "invalid"
-      ? "quarantined"
-      : "unavailable";
+    return saved.kind === "marked" && saved.key === envelope.key
+      ? "stored"
+      : saved.kind === "invalid"
+        ? "invalid"
+        : "unavailable";
   } catch {
     return "unavailable";
+  }
+}
+
+export function clearRegistrationReconciliation(
+  storage: RegistrationOutboxStorage | null,
+  context: RegistrationContext,
+  key: string,
+): boolean {
+  if (!storage || !uuidPattern.test(key)) return false;
+  const current = readRegistrationOutbox(storage, context);
+  if (current.kind !== "valid" || current.envelope.key !== key) return false;
+  const marker = readRegistrationReconciliation(storage, context);
+  if (marker.kind === "empty") return true;
+  if (marker.kind !== "marked" || marker.key !== key) return false;
+  try {
+    storage.removeItem(registrationReconciliationKey(context));
+    return readRegistrationReconciliation(storage, context).kind === "empty";
+  } catch {
+    return false;
   }
 }
 
@@ -231,8 +252,21 @@ export function writeRegistrationOutbox(
 export function clearRegistrationOutbox(
   storage: RegistrationOutboxStorage | null,
   context: RegistrationContext,
+  expectedKey?: string,
 ): boolean {
   if (!storage) return false;
+  if (expectedKey !== undefined && !uuidPattern.test(expectedKey)) return false;
+  if (expectedKey !== undefined) {
+    const current = readRegistrationOutbox(storage, context);
+    if (current.kind === "unavailable" || current.kind === "invalid")
+      return false;
+    if (current.kind === "valid" && current.envelope.key !== expectedKey)
+      return false;
+    const marker = readRegistrationReconciliation(storage, context);
+    if (marker.kind === "invalid" || marker.kind === "unavailable")
+      return false;
+    if (marker.kind === "marked" && marker.key !== expectedKey) return false;
+  }
   try {
     storage.removeItem(registrationOutboxKey(context));
     if (readRegistrationOutbox(storage, context).kind !== "empty") return false;

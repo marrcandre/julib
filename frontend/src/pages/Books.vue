@@ -79,6 +79,7 @@ import {
   type Session,
 } from "../api";
 import {
+  clearRegistrationReconciliation,
   clearRegistrationOutbox,
   createRegistrationEnvelope,
   isValidRegistrationReceipt,
@@ -860,13 +861,6 @@ function registrationAttemptActive(
     activeContext.libraryId === context.libraryId
   );
 }
-function reconciliationStatus(
-  result: ReturnType<typeof markRegistrationReconciliation>,
-): RegistrationOutboxStatus {
-  if (result === "stored") return "reconcile";
-  if (result === "quarantined" || result === "invalid") return "corrupt";
-  return "unavailable";
-}
 async function run(fn: () => Promise<void>) {
   error.value = "";
   busy.value = true;
@@ -1315,6 +1309,18 @@ async function save() {
     }
 
     if (!registrationAttemptActive(context, generation)) return;
+    const marked = markRegistrationReconciliation(
+      registrationStorage(),
+      context,
+      envelope,
+    );
+    if (marked !== "stored") {
+      registrationOutboxStatus.value =
+        marked === "invalid" ? "corrupt" : "unavailable";
+      throw new Error(
+        "Não foi possível proteger o cadastro antes do envio. Tente novamente.",
+      );
+    }
     try {
       const registration = JSON.parse(envelope.body) as RegistrationIn;
       const receipt = await api<unknown>("/registrations", {
@@ -1336,26 +1342,18 @@ async function save() {
         registrationContext.value?.userId === context.userId &&
         registrationContext.value?.libraryId === context.libraryId;
       if (registrationErrorNeedsCatalogCheck(e)) {
-        const marked = markRegistrationReconciliation(
-          registrationStorage(),
-          context,
-          envelope.key,
-        );
-        if (stillSameContext)
-          registrationOutboxStatus.value = reconciliationStatus(marked);
+        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
       } else if (
         replayedPendingOperation &&
         isDefinitiveRegistrationRejection(e)
       ) {
-        const marked = markRegistrationReconciliation(
+        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
+      } else if (isDefinitiveRegistrationRejection(e)) {
+        const removed = clearRegistrationOutbox(
           registrationStorage(),
           context,
           envelope.key,
         );
-        if (stillSameContext)
-          registrationOutboxStatus.value = reconciliationStatus(marked);
-      } else if (isDefinitiveRegistrationRejection(e)) {
-        const removed = clearRegistrationOutbox(registrationStorage(), context);
         if (stillSameContext) {
           if (removed) {
             pendingRegistration.value = null;
@@ -1363,11 +1361,25 @@ async function save() {
             operationKey.value = crypto.randomUUID();
           } else registrationOutboxStatus.value = "cleanup";
         }
+      } else {
+        const retryAllowed = clearRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope.key,
+        );
+        if (stillSameContext)
+          registrationOutboxStatus.value = retryAllowed
+            ? "pending"
+            : "reconcile";
       }
       throw e;
     }
 
-    const removed = clearRegistrationOutbox(registrationStorage(), context);
+    const removed = clearRegistrationOutbox(
+      registrationStorage(),
+      context,
+      envelope.key,
+    );
     const stillActive = registrationAttemptActive(context, generation);
     if (stillActive) {
       if (removed) {

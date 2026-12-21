@@ -223,6 +223,142 @@ test("a receipt fingerprint conflict requires catalog reconciliation", async ({
   expect(requests).toHaveLength(1);
 });
 
+test("a reconciliation remains blocked after all later storage writes fail", async ({
+  page,
+}) => {
+  let releaseConflict!: () => void;
+  const conflictGate = new Promise<void>((resolve) => {
+    releaseConflict = resolve;
+  });
+  const requests = await mockApi(page, [
+    {
+      status: 409,
+      detail:
+        "Esta operação já foi concluída com outros dados. Abra um novo cadastro.",
+      gate: conflictGate,
+    },
+  ]);
+  await page.goto("/livros");
+  const dialog = await openManualRegistration(page);
+  await enterManualBook(dialog, "Operação protegida antes do POST");
+  const conflictResponse = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname.endsWith("/registrations") &&
+      response.status() === 409,
+  );
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await expect.poll(() => requests.length).toBe(1);
+  await page.evaluate(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (name.startsWith("julib:registration:"))
+        throw new Error("registration storage is now read-only");
+      original.call(this, name, value);
+    };
+  });
+
+  releaseConflict();
+  await conflictResponse;
+  await expect(page.getByText(/confira o catálogo/i)).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(/confira o catálogo/i)).toBeVisible();
+  const storedEnvelope = await page.evaluate(() =>
+    sessionStorage.getItem("julib:registration:v1:1:7"),
+  );
+  expect(storedEnvelope).not.toBeNull();
+  expect(JSON.parse(storedEnvelope!).body).toBe(requests[0]);
+  expect(
+    await page.evaluate(() =>
+      JSON.parse(
+        sessionStorage.getItem("julib:registration-reconcile:v1:1:7") || "null",
+      ),
+    ),
+  ).toMatchObject({ version: 1, key: JSON.parse(requests[0]).key });
+});
+
+test("a late success cannot remove a replacement registration in the same library", async ({
+  page,
+}) => {
+  let releaseOldSuccess!: () => void;
+  let releaseNewSuccess!: () => void;
+  const oldSuccessGate = new Promise<void>((resolve) => {
+    releaseOldSuccess = resolve;
+  });
+  const newSuccessGate = new Promise<void>((resolve) => {
+    releaseNewSuccess = resolve;
+  });
+  const requests = await mockApi(
+    page,
+    [
+      { status: 200, gate: oldSuccessGate },
+      { status: 200, gate: newSuccessGate },
+    ],
+    [
+      { id: 7, name: "Biblioteca A", role: "admin" },
+      { id: 8, name: "Biblioteca B", role: "admin" },
+    ],
+  );
+  page.on("dialog", (dialog) => void dialog.accept());
+  const switchLibrary = async (name: string, id: number) => {
+    await page.locator(".library-switcher > summary").click();
+    await page.getByRole("menuitemradio", { name }).click();
+    await expect(page).toHaveURL(
+      new RegExp(`/bibliotecas/${id}/livros(?:\\?.*)?$`),
+    );
+  };
+  const waitForRegistrationResponse = () =>
+    page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/registrations") &&
+        response.status() === 200,
+    );
+
+  await page.goto("/bibliotecas/7/livros");
+  let dialog = await openManualRegistration(page);
+  await enterManualBook(dialog, "Resposta antiga de A");
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await expect.poll(() => requests.length).toBe(1);
+  await page.keyboard.press("Escape");
+  await switchLibrary("Biblioteca B", 8);
+  await switchLibrary("Biblioteca A", 7);
+  await expect(
+    page.getByRole("button", {
+      name: "Conferi o catálogo; descartar pendência",
+    }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", {
+      name: "Conferi o catálogo; descartar pendência",
+    })
+    .click();
+  dialog = await openManualRegistration(page);
+  await enterManualBook(dialog, "Operação substituta de A");
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await expect.poll(() => requests.length).toBe(2);
+
+  const oldSuccess = waitForRegistrationResponse();
+  releaseOldSuccess();
+  await oldSuccess;
+  await page.waitForTimeout(250);
+  const replacementEnvelope = await page.evaluate(() =>
+    sessionStorage.getItem("julib:registration:v1:1:7"),
+  );
+  expect(replacementEnvelope).not.toBeNull();
+  expect(JSON.parse(replacementEnvelope!).body).toBe(requests[1]);
+  expect(
+    await page.evaluate(() =>
+      JSON.parse(
+        sessionStorage.getItem("julib:registration-reconcile:v1:1:7") || "null",
+      ),
+    ),
+  ).toMatchObject({ version: 1, key: JSON.parse(requests[1]).key });
+
+  const newSuccess = waitForRegistrationResponse();
+  releaseNewSuccess();
+  await newSuccess;
+  await expect(dialog).not.toBeVisible();
+});
+
 test("an incoherent success response keeps the operation for catalog reconciliation", async ({
   page,
 }) => {
