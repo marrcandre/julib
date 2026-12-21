@@ -20,6 +20,11 @@ export type RegistrationReconciliationRead =
   | { kind: "marked"; key: string }
   | { kind: "invalid" }
   | { kind: "unavailable" };
+export type RegistrationReconciliationWrite =
+  | "stored"
+  | "quarantined"
+  | "invalid"
+  | "unavailable";
 export type RegistrationOutboxStorage = Pick<
   Storage,
   "getItem" | "setItem" | "removeItem"
@@ -92,7 +97,7 @@ export function markRegistrationReconciliation(
   storage: RegistrationOutboxStorage | null,
   context: RegistrationContext,
   key: string,
-): RegistrationOutboxWrite {
+): RegistrationReconciliationWrite {
   if (!storage) return "unavailable";
   if (
     !validId(context.userId) ||
@@ -105,7 +110,19 @@ export function markRegistrationReconciliation(
       registrationReconciliationKey(context),
       JSON.stringify({ version: 1, key }),
     );
-    return "stored";
+    const saved = readRegistrationReconciliation(storage, context);
+    if (saved.kind === "marked" && saved.key === key) return "stored";
+  } catch {
+    // Fall through to an invalid outbox value, which blocks replay after reload.
+  }
+  try {
+    storage.setItem(
+      registrationOutboxKey(context),
+      JSON.stringify({ version: 1, reconciliation_required: true, key }),
+    );
+    return readRegistrationOutbox(storage, context).kind === "invalid"
+      ? "quarantined"
+      : "unavailable";
   } catch {
     return "unavailable";
   }
@@ -217,9 +234,10 @@ export function clearRegistrationOutbox(
 ): boolean {
   if (!storage) return false;
   try {
-    storage.removeItem(registrationReconciliationKey(context));
     storage.removeItem(registrationOutboxKey(context));
-    return true;
+    if (readRegistrationOutbox(storage, context).kind !== "empty") return false;
+    storage.removeItem(registrationReconciliationKey(context));
+    return readRegistrationReconciliation(storage, context).kind === "empty";
   } catch {
     return false;
   }

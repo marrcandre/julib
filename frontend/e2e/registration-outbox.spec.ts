@@ -13,6 +13,7 @@ async function mockApi(
   responses: ResponseSpec[],
   libraries = [{ id: 7, name: "Teste", role: "admin" }],
   duplicateCheckGate?: Promise<void>,
+  onCatalogRequest?: (url: string) => void,
 ) {
   const requests: string[] = [];
   await page.route("**/api/v1/**", async (route: Route) => {
@@ -32,6 +33,7 @@ async function mockApi(
         },
       });
     if (url.pathname.endsWith("/books")) {
+      onCatalogRequest?.(route.request().url());
       if (url.searchParams.get("scope") === "all" && duplicateCheckGate)
         await duplicateCheckGate;
       return route.fulfill({ json: { items: [], total: 0 } });
@@ -258,6 +260,7 @@ test("late success and error responses from another library leave the active for
   const failureGate = new Promise<void>((resolve) => {
     releaseFailure = resolve;
   });
+  const catalogRequests: string[] = [];
   const requests = await mockApi(
     page,
     [
@@ -268,6 +271,8 @@ test("late success and error responses from another library leave the active for
       { id: 7, name: "Biblioteca A", role: "admin" },
       { id: 8, name: "Biblioteca B", role: "admin" },
     ],
+    undefined,
+    (url) => catalogRequests.push(url),
   );
 
   const switchLibrary = async (name: string, id: number) => {
@@ -300,10 +305,13 @@ test("late success and error responses from another library leave the active for
   await switchLibrary("Biblioteca B", 8);
   dialog = await openManualRegistration(page);
   await enterManualBook(dialog, "Formulário ativo da biblioteca B");
+  const catalogRequestsBeforeLateSuccess = catalogRequests.length;
   const successResponse = waitForRegistrationResponse(200);
   releaseSuccess();
   await successResponse;
   await waitForVueUpdate();
+  await page.waitForTimeout(250);
+  expect(catalogRequests).toHaveLength(catalogRequestsBeforeLateSuccess);
   await expect(dialog).toBeVisible();
   await expect(dialog.getByLabel("Título *", { exact: true })).toHaveValue(
     "Formulário ativo da biblioteca B",
@@ -363,4 +371,115 @@ test("registration fields stay locked while the duplicate check is pending", asy
   releaseCheck();
   await expect(dialog).not.toBeVisible();
   expect(requests).toHaveLength(1);
+});
+
+test("a duplicate check from a disposed A view cannot overwrite a new A registration", async ({
+  page,
+}) => {
+  let releaseCheck!: () => void;
+  const duplicateCheckGate = new Promise<void>((resolve) => {
+    releaseCheck = resolve;
+  });
+  const requests = await mockApi(
+    page,
+    [{ status: 200 }],
+    [
+      { id: 7, name: "Biblioteca A", role: "admin" },
+      { id: 8, name: "Biblioteca B", role: "admin" },
+    ],
+    duplicateCheckGate,
+  );
+  const switchLibrary = async (name: string, id: number) => {
+    await page.locator(".library-switcher > summary").click();
+    await page.getByRole("menuitemradio", { name }).click();
+    await expect(page).toHaveURL(
+      new RegExp(`/bibliotecas/${id}/livros(?:\\?.*)?$`),
+    );
+  };
+
+  await page.goto("/bibliotecas/7/livros");
+  let dialog = await openManualRegistration(page);
+  await enterManualBook(dialog, "Cadastro antigo de A");
+  await dialog.getByLabel("ISBN", { exact: true }).fill("9780261102217");
+  const oldDuplicateCheck = page.waitForRequest(
+    (request) =>
+      new URL(request.url()).searchParams.get("scope") === "all" &&
+      new URL(request.url()).searchParams.has("q"),
+  );
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await oldDuplicateCheck;
+  await page.keyboard.press("Escape");
+
+  await switchLibrary("Biblioteca B", 8);
+  await switchLibrary("Biblioteca A", 7);
+  dialog = await openManualRegistration(page);
+  await enterManualBook(dialog, "Novo cadastro de A");
+
+  const oldDuplicateResponse = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).searchParams.get("scope") === "all" &&
+      new URL(response.url()).searchParams.has("q"),
+  );
+  releaseCheck();
+  await oldDuplicateResponse;
+  await page.waitForTimeout(250);
+  expect(requests).toHaveLength(0);
+  expect(
+    await page.evaluate(() =>
+      Object.keys(sessionStorage).filter((key) =>
+        key.startsWith("julib:registration:v1:"),
+      ),
+    ),
+  ).toEqual([]);
+
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(requests[0]).book.title).toBe("Novo cadastro de A");
+  expect(
+    await page.evaluate(() =>
+      Object.keys(sessionStorage).filter((key) =>
+        key.startsWith("julib:registration:v1:"),
+      ),
+    ),
+  ).toEqual([]);
+});
+
+test("closing a form cancels its pending duplicate check", async ({ page }) => {
+  let releaseCheck!: () => void;
+  const duplicateCheckGate = new Promise<void>((resolve) => {
+    releaseCheck = resolve;
+  });
+  const requests = await mockApi(
+    page,
+    [{ status: 200 }],
+    undefined,
+    duplicateCheckGate,
+  );
+
+  await page.goto("/livros");
+  let dialog = await openManualRegistration(page);
+  await enterManualBook(dialog, "Cadastro que será cancelado");
+  await dialog.getByLabel("ISBN", { exact: true }).fill("9780261102217");
+  const oldDuplicateCheck = page.waitForRequest(
+    (request) => new URL(request.url()).searchParams.get("scope") === "all",
+  );
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await oldDuplicateCheck;
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  const oldDuplicateResponse = page.waitForResponse(
+    (response) => new URL(response.url()).searchParams.get("scope") === "all",
+  );
+  releaseCheck();
+  await oldDuplicateResponse;
+  await page.waitForTimeout(250);
+  expect(requests).toHaveLength(0);
+  expect(
+    await page.evaluate(() =>
+      Object.keys(sessionStorage).filter((key) =>
+        key.startsWith("julib:registration:v1:"),
+      ),
+    ),
+  ).toEqual([]);
 });

@@ -96,6 +96,84 @@ it("persists reconciliation separately and associates it with the operation key"
   });
 });
 
+it("quarantines the pending envelope if the reconciliation marker cannot be written", () => {
+  const base = memoryStorage();
+  const envelope = createRegistrationEnvelope(context, registration)!;
+  const markerKey = registrationReconciliationKey(context);
+  const outboxKey = registrationOutboxKey(context);
+  const storage: RegistrationOutboxStorage = {
+    getItem: (name) => base.getItem(name),
+    setItem: (name, value) => {
+      if (name === markerKey) throw new Error("marker storage failed");
+      base.setItem(name, value);
+    },
+    removeItem: (name) => base.removeItem(name),
+  };
+  expect(writeRegistrationOutbox(storage, context, envelope)).toBe("stored");
+
+  expect(markRegistrationReconciliation(storage, context, envelope.key)).toBe(
+    "quarantined",
+  );
+  expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "invalid" });
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "empty",
+  });
+  expect(base.getItem(outboxKey)).not.toBe(JSON.stringify(envelope));
+});
+
+it("retains a reconciliation marker when removing the envelope fails", () => {
+  const base = memoryStorage();
+  const envelope = createRegistrationEnvelope(context, registration)!;
+  expect(writeRegistrationOutbox(base, context, envelope)).toBe("stored");
+  expect(markRegistrationReconciliation(base, context, envelope.key)).toBe(
+    "stored",
+  );
+  const storage: RegistrationOutboxStorage = {
+    getItem: (name) => base.getItem(name),
+    setItem: (name, value) => base.setItem(name, value),
+    removeItem: (name) => {
+      if (name === registrationOutboxKey(context))
+        throw new Error("outbox removal failed");
+      base.removeItem(name);
+    },
+  };
+
+  expect(clearRegistrationOutbox(storage, context)).toBe(false);
+  expect(readRegistrationOutbox(storage, context)).toEqual({
+    kind: "valid",
+    envelope,
+  });
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "marked",
+    key: envelope.key,
+  });
+});
+
+it("keeps reconciliation blocked across reload when marker removal fails", () => {
+  const base = memoryStorage();
+  const envelope = createRegistrationEnvelope(context, registration)!;
+  expect(writeRegistrationOutbox(base, context, envelope)).toBe("stored");
+  expect(markRegistrationReconciliation(base, context, envelope.key)).toBe(
+    "stored",
+  );
+  const storage: RegistrationOutboxStorage = {
+    getItem: (name) => base.getItem(name),
+    setItem: (name, value) => base.setItem(name, value),
+    removeItem: (name) => {
+      if (name === registrationReconciliationKey(context))
+        throw new Error("marker removal failed");
+      base.removeItem(name);
+    },
+  };
+
+  expect(clearRegistrationOutbox(storage, context)).toBe(false);
+  expect(readRegistrationOutbox(base, context)).toEqual({ kind: "empty" });
+  expect(readRegistrationReconciliation(base, context)).toEqual({
+    kind: "marked",
+    key: envelope.key,
+  });
+});
+
 it("rejects malformed reconciliation markers without deleting them", () => {
   const storage = memoryStorage();
   const markerKey = registrationReconciliationKey(context);

@@ -104,6 +104,7 @@ const rows = ref(savedPagination.rows),
 const resultsRoot = ref<HTMLElement>();
 let catalogReady = false;
 let disposed = false;
+let registrationGeneration = 0;
 const catalogLoaded = ref(false);
 const catalogUpdating = ref(false);
 const catalogError = ref("");
@@ -241,6 +242,13 @@ const error = ref(""),
   selectedCopies = ref<number[]>([]);
 const bulkOpen = ref(false),
   missingLocation = ref(initialCatalog.missing);
+watch(
+  formOpen,
+  () => {
+    registrationGeneration += 1;
+  },
+  { flush: "sync" },
+);
 const external = ref(""),
   candidates = ref<SearchCandidate[]>([]),
   candidatesNeedEnrichment = ref(true),
@@ -839,6 +847,26 @@ function retryRegistrationOutboxRead() {
   if (registrationOutboxStatus.value === "unavailable")
     error.value = registrationOutboxMessage.value;
 }
+function registrationAttemptActive(
+  context: RegistrationContext,
+  generation: number,
+) {
+  const activeContext = registrationContext.value;
+  return (
+    !disposed &&
+    formOpen.value &&
+    generation === registrationGeneration &&
+    activeContext?.userId === context.userId &&
+    activeContext.libraryId === context.libraryId
+  );
+}
+function reconciliationStatus(
+  result: ReturnType<typeof markRegistrationReconciliation>,
+): RegistrationOutboxStatus {
+  if (result === "stored") return "reconcile";
+  if (result === "quarantined" || result === "invalid") return "corrupt";
+  return "unavailable";
+}
 async function run(fn: () => Promise<void>) {
   error.value = "";
   busy.value = true;
@@ -1216,6 +1244,7 @@ async function useCandidate(candidate: SearchCandidate) {
 }
 async function save() {
   if (enriching.value || busy.value) return;
+  const generation = registrationGeneration;
   await run(async () => {
     let context = registrationContext.value;
     if (!context) {
@@ -1251,11 +1280,7 @@ async function save() {
           (b) => b.isbn === canonicalIsbn(form.value.isbn),
         );
       }
-      if (
-        registrationContext.value?.userId !== context.userId ||
-        registrationContext.value?.libraryId !== context.libraryId
-      )
-        return;
+      if (!registrationAttemptActive(context, generation)) return;
       if (
         existing &&
         !confirm(
@@ -1282,18 +1307,14 @@ async function save() {
         throw new Error(
           "Não foi possível preparar o salvamento com segurança.",
         );
-    }
+      }
       pendingRegistration.value = envelope;
       registrationOutboxStatus.value = "pending";
     } else if (registrationOutboxStatus.value !== "pending") {
       throw new Error(registrationOutboxMessage.value);
     }
 
-    if (
-      registrationContext.value?.userId !== context.userId ||
-      registrationContext.value?.libraryId !== context.libraryId
-    )
-      return;
+    if (!registrationAttemptActive(context, generation)) return;
     try {
       const registration = JSON.parse(envelope.body) as RegistrationIn;
       const receipt = await api<unknown>("/registrations", {
@@ -1315,27 +1336,29 @@ async function save() {
         registrationContext.value?.userId === context.userId &&
         registrationContext.value?.libraryId === context.libraryId;
       if (registrationErrorNeedsCatalogCheck(e)) {
-        markRegistrationReconciliation(
+        const marked = markRegistrationReconciliation(
           registrationStorage(),
           context,
           envelope.key,
         );
-        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
+        if (stillSameContext)
+          registrationOutboxStatus.value = reconciliationStatus(marked);
       } else if (
         replayedPendingOperation &&
         isDefinitiveRegistrationRejection(e)
       ) {
-        markRegistrationReconciliation(
+        const marked = markRegistrationReconciliation(
           registrationStorage(),
           context,
           envelope.key,
         );
-        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
+        if (stillSameContext)
+          registrationOutboxStatus.value = reconciliationStatus(marked);
       } else if (isDefinitiveRegistrationRejection(e)) {
         const removed = clearRegistrationOutbox(registrationStorage(), context);
         if (stillSameContext) {
           if (removed) {
-        pendingRegistration.value = null;
+            pendingRegistration.value = null;
             registrationOutboxStatus.value = "ready";
             operationKey.value = crypto.randomUUID();
           } else registrationOutboxStatus.value = "cleanup";
@@ -1345,21 +1368,20 @@ async function save() {
     }
 
     const removed = clearRegistrationOutbox(registrationStorage(), context);
-    const stillSameContext =
-      registrationContext.value?.userId === context.userId &&
-      registrationContext.value?.libraryId === context.libraryId;
-    if (stillSameContext) {
+    const stillActive = registrationAttemptActive(context, generation);
+    if (stillActive) {
       if (removed) {
-    pendingRegistration.value = null;
+        pendingRegistration.value = null;
         registrationOutboxStatus.value = "ready";
-    operationKey.value = crypto.randomUUID();
+        operationKey.value = crypto.randomUUID();
       } else registrationOutboxStatus.value = "cleanup";
     }
+    if (!stillActive) return;
     message.value =
       registrationTarget.value === "wishlist"
         ? "Livro adicionado aos desejados."
         : "Exemplar cadastrado.";
-    if (stillSameContext && !removed) {
+    if (!removed) {
       error.value = registrationOutboxMessage.value;
       await load();
       return;
