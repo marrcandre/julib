@@ -26,6 +26,8 @@ test("camera reads ISBN automatically without saving or overwriting selected dat
         email: "test@example.com",
         technical: false,
         library: "Teste",
+        libraries: [{ id: 7, name: "Teste", role: "admin" }],
+        can_create_libraries: false,
         csrf: "test",
         avatar_url: "",
       };
@@ -113,6 +115,8 @@ test("camera permission denial keeps manual registration available", async ({
             email: "test@example.com",
             technical: false,
             library: "Teste",
+            libraries: [{ id: 7, name: "Teste", role: "admin" }],
+            can_create_libraries: false,
             csrf: "test",
             avatar_url: "",
           }
@@ -162,6 +166,8 @@ test("a new camera scan exits an earlier ISBN metadata review", async ({
         email: "test@example.com",
         technical: false,
         library: "Teste",
+        libraries: [{ id: 7, name: "Teste", role: "admin" }],
+        can_create_libraries: false,
         csrf: "test",
         avatar_url: "",
       };
@@ -228,6 +234,8 @@ test("a repeated scan coalesces while the same ISBN request is pending", async (
           email: "test@example.com",
           technical: false,
           library: "Teste",
+          libraries: [{ id: 7, name: "Teste", role: "admin" }],
+          can_create_libraries: false,
           csrf: "test",
           avatar_url: "",
         },
@@ -297,6 +305,8 @@ test("closing while camera permission is pending stops the late stream", async (
             email: "test@example.com",
             technical: false,
             library: "Teste",
+            libraries: [{ id: 7, name: "Teste", role: "admin" }],
+            can_create_libraries: false,
             csrf: "test",
             avatar_url: "",
           }

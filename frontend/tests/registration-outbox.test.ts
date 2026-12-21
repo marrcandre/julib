@@ -1,0 +1,162 @@
+import { expect, it } from "vitest";
+import {
+  clearRegistrationOutbox,
+  createRegistrationEnvelope,
+  readRegistrationOutbox,
+  registrationOutboxKey,
+  writeRegistrationOutbox,
+  type RegistrationOutboxStorage,
+} from "../src/registration-outbox";
+
+const context = { userId: 17, libraryId: 29 };
+const key = "123e4567-e89b-42d3-a456-426614174000";
+const registration = {
+  target: "collection" as const,
+  key,
+  book: {
+    title: "Título manual",
+    subtitle: "",
+    description: "",
+    subjects: ["Ficção"],
+    authors: ["Autora"],
+    isbn: "9780261102217",
+    publisher: "",
+    edition: "",
+    year: "",
+    language: "",
+    page_count: null,
+    cover_url: "",
+    source: "",
+    source_id: "",
+    tag_ids: [3],
+    provenance: {},
+  },
+  existing_book_id: null,
+  location_id: 4,
+  acquired_on: null,
+};
+
+function memoryStorage(): RegistrationOutboxStorage {
+  const values = new Map<string, string>();
+  return {
+    getItem: (name) => values.get(name) ?? null,
+    setItem: (name, value) => values.set(name, value),
+    removeItem: (name) => values.delete(name),
+  };
+}
+
+it("stores one exact registration snapshot under its user and library scope", () => {
+  const storage = memoryStorage();
+  const envelope = createRegistrationEnvelope(context, registration);
+  expect(registrationOutboxKey(context)).toBe("julib:registration:v1:17:29");
+  expect(envelope?.body).toBe(JSON.stringify(registration));
+  expect(envelope).toEqual({
+    version: 1,
+    user_id: 17,
+    library_id: 29,
+    key,
+    body: JSON.stringify(registration),
+  });
+  expect(writeRegistrationOutbox(storage, context, envelope!)).toBe("stored");
+  expect(readRegistrationOutbox(storage, context)).toEqual({
+    kind: "valid",
+    envelope,
+  });
+  expect(
+    readRegistrationOutbox(storage, { userId: 18, libraryId: 29 }),
+  ).toEqual({ kind: "empty" });
+  expect(
+    readRegistrationOutbox(storage, { userId: 17, libraryId: 30 }),
+  ).toEqual({ kind: "empty" });
+  expect(clearRegistrationOutbox(storage, context)).toBe(true);
+  expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "empty" });
+});
+
+it("accepts a complete registration with external field provenance", () => {
+  const source = {
+    source: "google",
+    source_id: "volume-1",
+    url: "",
+    alternatives: [],
+  };
+  const body = {
+    target: "collection" as const,
+    key,
+    book: {
+      title: "Título sugerido",
+      subtitle: "",
+      description: "",
+      subjects: ["Ficção"],
+      authors: ["Ada Lovelace", "Grace Hopper"],
+      isbn: "",
+      publisher: "Editora",
+      edition: "",
+      year: "",
+      language: "",
+      page_count: null,
+      cover_url: "",
+      source: "google",
+      source_id: "volume-1",
+      tag_ids: [7],
+      provenance: {
+        title: source,
+        authors: source,
+        publisher: { ...source, source: "cbl", source_id: "isbn-1" },
+        subjects: source,
+      },
+    },
+    existing_book_id: null,
+    location_id: null,
+    acquired_on: null,
+  };
+  expect(createRegistrationEnvelope(context, body)).not.toBeNull();
+});
+
+it("refuses an incompatible or malformed stored envelope without deleting it", () => {
+  const storage = memoryStorage();
+  const envelope = createRegistrationEnvelope(context, registration)!;
+  const storageKey = registrationOutboxKey(context);
+  storage.setItem(storageKey, JSON.stringify({ ...envelope, version: 2 }));
+  expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "invalid" });
+  expect(storage.getItem(storageKey)).not.toBeNull();
+
+  storage.setItem(
+    storageKey,
+    JSON.stringify({ ...envelope, library_id: context.libraryId + 1 }),
+  );
+  expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "invalid" });
+  expect(storage.getItem(storageKey)).not.toBeNull();
+
+  const invalidRegistration = {
+    ...registration,
+    book: { ...registration.book, unrecognized: true },
+  };
+  storage.setItem(
+    storageKey,
+    JSON.stringify({ ...envelope, body: JSON.stringify(invalidRegistration) }),
+  );
+  expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "invalid" });
+  expect(storage.getItem(storageKey)).not.toBeNull();
+});
+
+it("blocks persistence when session storage cannot be read or written", () => {
+  const blocked: RegistrationOutboxStorage = {
+    getItem() {
+      throw new DOMException("blocked", "SecurityError");
+    },
+    setItem() {
+      throw new DOMException("blocked", "SecurityError");
+    },
+    removeItem() {
+      throw new DOMException("blocked", "SecurityError");
+    },
+  };
+  const envelope = createRegistrationEnvelope(context, registration)!;
+  expect(readRegistrationOutbox(blocked, context)).toEqual({
+    kind: "unavailable",
+  });
+  expect(writeRegistrationOutbox(blocked, context, envelope)).toBe(
+    "unavailable",
+  );
+  expect(clearRegistrationOutbox(blocked, context)).toBe(false);
+});

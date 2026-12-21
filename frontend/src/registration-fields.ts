@@ -293,7 +293,11 @@ export function invalidateFieldIdentity(
   emptyValue: MetadataValue,
 ): { state: RegistrationFieldState; value: MetadataValue } {
   if (state.origin !== "external")
-    return { state: { origin: "manual" }, value: currentValue };
+    return { state: rejectSuggestion(state), value: currentValue };
+  if (state.previous?.origin === "manual") {
+    const restored = restorePrevious(state);
+    return { state: restored.state, value: restored.value ?? emptyValue };
+  }
   return {
     state: { origin: "manual" },
     value: state.manualBaseline ?? emptyValue,

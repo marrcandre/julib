@@ -58,6 +58,8 @@ for (const width of [393, 1280])
           user_id: 1,
           name: "Teste",
           library: "Casa",
+          libraries: [{ id: 7, name: "Casa", role: "admin" }],
+          can_create_libraries: false,
           technical: false,
           csrf: "test",
           catalog_view: "covers",
@@ -170,6 +172,8 @@ test("late enrichment never overwrites a manual draft", async ({ page }) => {
         user_id: 1,
         name: "Teste",
         library: "Casa",
+        libraries: [{ id: 7, name: "Casa", role: "admin" }],
+        can_create_libraries: false,
         technical: false,
         csrf: "test",
       };

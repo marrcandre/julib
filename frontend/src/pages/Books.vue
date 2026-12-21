@@ -40,6 +40,7 @@ import {
   acceptSuggestion,
   createFieldStates,
   fieldStatesFromExternalValues,
+  invalidateFieldIdentity,
   markFieldManual,
   metadataFields,
   normalizeAuthors,
@@ -77,6 +78,16 @@ import {
   type Tag,
   type Session,
 } from "../api";
+import {
+  clearRegistrationOutbox,
+  createRegistrationEnvelope,
+  readRegistrationOutbox,
+  registrationOutboxKey,
+  writeRegistrationOutbox,
+  type RegistrationContext,
+  type RegistrationEnvelope,
+  type RegistrationIn,
+} from "../registration-outbox";
 import {
   BrowserMultiFormatReader,
   type IScannerControls,
@@ -158,8 +169,17 @@ watch(catalogView, (view) => {
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let loadVersion = 0;
 const enriching = ref(false);
-const pendingRegistration = ref<Record<string, unknown> | null>(null);
-const operationKey = ref(crypto.randomUUID());
+type RegistrationOutboxStatus =
+  | "no-context"
+  | "ready"
+  | "pending"
+  | "reconcile"
+  | "corrupt"
+  | "unavailable"
+  | "cleanup";
+const pendingRegistration = ref<RegistrationEnvelope | null>(null);
+const registrationOutboxStatus = ref<RegistrationOutboxStatus>("no-context");
+const operationKey = ref<string>(crypto.randomUUID());
 const router = useRouter();
 const route = useRoute(),
   books = ref<Book[]>([]),
@@ -170,6 +190,24 @@ const libraryBooksPath = computed(() =>
     ? `/bibliotecas/${route.params.libraryId}/livros`
     : "/livros",
 );
+const registrationContext = computed<RegistrationContext | null>(() => {
+  const userId = session?.value?.user_id;
+  const rawLibraryId = String(route.params.libraryId || "");
+  if (
+    !Number.isSafeInteger(userId) ||
+    (userId ?? 0) < 1 ||
+    !/^[1-9]\d*$/.test(rawLibraryId)
+  )
+    return null;
+  const libraryId = Number(rawLibraryId);
+  return Number.isSafeInteger(libraryId)
+    ? { userId: userId as number, libraryId }
+    : null;
+});
+const registrationScopeKey = computed(() => {
+  const context = registrationContext.value;
+  return context ? registrationOutboxKey(context) : "";
+});
 const initialCatalog = readCatalogQuery(
   route.query,
   readCatalogOrder(session?.value?.user_id),
@@ -341,6 +379,80 @@ const form = ref(blank()),
   newTag = ref(""),
   shareUrl = ref("");
 const fieldStates = ref(createFieldStates());
+function registrationStorage(): Storage | null {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+function refreshRegistrationOutbox() {
+  const context = registrationContext.value;
+  pendingRegistration.value = null;
+  if (!context) {
+    registrationOutboxStatus.value = "no-context";
+    return;
+  }
+  const result = readRegistrationOutbox(registrationStorage(), context);
+  if (result.kind === "empty") {
+    registrationOutboxStatus.value = "ready";
+  } else if (result.kind === "valid") {
+    pendingRegistration.value = result.envelope;
+    registrationOutboxStatus.value = "pending";
+    operationKey.value = result.envelope.key;
+  } else {
+    registrationOutboxStatus.value =
+      result.kind === "invalid" ? "corrupt" : "unavailable";
+  }
+}
+const registrationOutboxMessage = computed(() => {
+  switch (registrationOutboxStatus.value) {
+    case "pending":
+      return "Um cadastro ainda não foi confirmado. Ele não será repetido automaticamente.";
+    case "reconcile":
+      return "O recibo indica dados diferentes ou um cadastro removido. Confira o catálogo antes de descartar esta pendência.";
+    case "corrupt":
+      return "A pendência local não pôde ser validada. Confira o catálogo antes de descartá-la.";
+    case "unavailable":
+      return "Não foi possível acessar o armazenamento desta sessão. O cadastro está bloqueado para evitar duplicidade.";
+    case "cleanup":
+      return "O cadastro foi confirmado, mas a pendência local não pôde ser removida. Confira o catálogo antes de continuar.";
+    case "no-context":
+      return "Não foi possível confirmar usuário e biblioteca ativos. O cadastro está bloqueado.";
+    case "ready":
+      return "";
+  }
+});
+const registrationFieldsLocked = computed(() =>
+  ["pending", "reconcile", "corrupt", "cleanup"].includes(
+    registrationOutboxStatus.value,
+  ),
+);
+const registrationLookupBlocked = computed(() =>
+  ["pending", "reconcile", "corrupt", "cleanup"].includes(
+    registrationOutboxStatus.value,
+  ),
+);
+const registrationCanSubmit = computed(() =>
+  ["ready", "pending"].includes(registrationOutboxStatus.value),
+);
+watch(
+  registrationScopeKey,
+  (key, previous) => {
+    if (previous && key !== previous) {
+      cancelSearch();
+      formOpen.value = false;
+      form.value = blank();
+      fieldStates.value = createFieldStates();
+      candidates.value = [];
+      metadataReviewMode.value = false;
+      metadataReviewIdentity.value = "";
+      metadataReviewStatus.value = "";
+    }
+    refreshRegistrationOutbox();
+  },
+  { immediate: true, flush: "sync" },
+);
 const pendingSuggestionFields = computed(() =>
   metadataFields.filter((field) => !!fieldStates.value[field].suggestion),
 );
@@ -361,6 +473,13 @@ const metadataFormValue: Record<MetadataField, () => MetadataValue> = {
 watch(
   () => form.value.isbn,
   (value, previous) => {
+    const normalized = normalizeIsbn(value);
+    const identity = normalized ? `isbn:${normalized}` : "";
+    for (const field of metadataFields) {
+      const state = fieldStates.value[field];
+      if (state.suggestion && state.suggestion.identity !== identity)
+        fieldStates.value[field] = rejectSuggestion(state);
+    }
     if (
       metadataReviewMode.value &&
       searchIdentity(value) !== metadataReviewIdentity.value
@@ -427,6 +546,41 @@ function setMetadataFieldValue(field: MetadataField, value: MetadataValue) {
     [metadataFormKeys[field]]: value,
   } as typeof form.value;
   applyingExternalFields = false;
+}
+function reconcileRegistrationIdentity() {
+  const normalized = normalizeIsbn(form.value.isbn);
+  const identity = normalized ? `isbn:${normalized}` : "";
+  const nextForm = { ...form.value } as Record<string, unknown>;
+  const nextStates = { ...fieldStates.value };
+  let removedExternalMetadata = false;
+  for (const field of metadataFields) {
+    const state = nextStates[field];
+    if (
+      state.origin === "external" &&
+      state.identity?.startsWith("isbn:") &&
+      state.identity !== identity
+    ) {
+      const invalidated = invalidateFieldIdentity(
+        state,
+        metadataFormValue[field](),
+        field === "page_count" ? null : "",
+      );
+      nextForm[metadataFormKeys[field]] =
+        invalidated.value ?? (field === "page_count" ? null : "");
+      nextStates[field] = invalidated.state;
+      removedExternalMetadata = true;
+    } else {
+      nextStates[field] = rejectSuggestion(state);
+    }
+  }
+  if (removedExternalMetadata) {
+    nextForm.source = "";
+    nextForm.source_id = "";
+  }
+  applyingExternalFields = true;
+  form.value = nextForm as typeof form.value;
+  applyingExternalFields = false;
+  fieldStates.value = nextStates;
 }
 function announceMetadataReview(message: string) {
   metadataReviewStatus.value = message;
@@ -549,6 +703,123 @@ function bibliographicPayload() {
     authors: normalizeAuthors(form.value.authors),
     provenance: provenanceForPayload(fieldStates.value),
   };
+}
+function registrationBody(existingBookId: number | null): RegistrationIn {
+  const payload = bibliographicPayload();
+  const book: RegistrationIn["book"] = {
+    title: payload.title,
+    subtitle: payload.subtitle,
+    description: payload.description,
+    subjects: payload.subjects,
+    authors: payload.authors,
+    isbn: payload.isbn,
+    publisher: payload.publisher,
+    edition: payload.edition,
+    year: payload.year,
+    language: payload.language,
+    page_count: payload.page_count,
+    cover_url: payload.cover_url,
+    source: payload.source,
+    source_id: payload.source_id,
+    tag_ids: payload.tag_ids,
+    provenance: payload.provenance,
+  };
+  return {
+    target: registrationTarget.value,
+    key: operationKey.value,
+    book,
+    existing_book_id: existingBookId,
+    location_id:
+      registrationTarget.value === "collection" ? copyLocation.value : null,
+    acquired_on:
+      registrationTarget.value === "collection" ? acquired.value || null : null,
+  };
+}
+function registrationErrorNeedsCatalogCheck(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /Esta operação já foi concluída com outros dados|Este cadastro foi excluído ou movido|recibo/i.test(
+    message,
+  );
+}
+function isDefinitiveRegistrationRejection(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 422 &&
+    !registrationErrorNeedsCatalogCheck(error)
+  );
+}
+function openPendingRegistration() {
+  const envelope = pendingRegistration.value;
+  if (!envelope) return;
+  try {
+    const registration = JSON.parse(envelope.body) as RegistrationIn;
+    const {
+      authors,
+      subjects = [],
+      provenance,
+      ...bookData
+    } = registration.book;
+    form.value = {
+      ...blank(),
+      ...bookData,
+      authors: authors.join("; "),
+      subjectsText: subjects.join("\n"),
+      tag_ids: [...(registration.book.tag_ids || [])],
+    };
+    const identity = normalizeIsbn(registration.book.isbn);
+    fieldStates.value = createFieldStates();
+    for (const field of metadataFields) {
+      const source = provenance?.[field];
+      if (source)
+        fieldStates.value[field] = {
+          origin: "external",
+          provenance: source,
+          ...(identity ? { identity: `isbn:${identity}` } : {}),
+        };
+    }
+    registrationTarget.value = registration.target;
+    copyLocation.value = registration.location_id ?? null;
+    acquired.value = registration.acquired_on ?? "";
+    operationKey.value = registration.key;
+    entryMethod.value = "manual";
+    candidates.value = [];
+    error.value = "";
+    formOpen.value = true;
+  } catch {
+    registrationOutboxStatus.value = "corrupt";
+    error.value = registrationOutboxMessage.value;
+    formOpen.value = true;
+  }
+}
+function discardRegistrationAfterCatalogCheck() {
+  if (
+    !["reconcile", "corrupt", "cleanup"].includes(
+      registrationOutboxStatus.value,
+    )
+  )
+    return;
+  const context = registrationContext.value;
+  if (!context) return;
+  if (
+    !window.confirm(
+      "Confira o catálogo da biblioteca ativa antes de descartar. Se o cadastro já foi concluído, iniciar outro pode criar um exemplar duplicado. Você conferiu?",
+    )
+  )
+    return;
+  if (!clearRegistrationOutbox(registrationStorage(), context)) {
+    registrationOutboxStatus.value = "unavailable";
+    error.value = registrationOutboxMessage.value;
+    return;
+  }
+  pendingRegistration.value = null;
+  registrationOutboxStatus.value = "ready";
+  operationKey.value = crypto.randomUUID();
+  error.value = "";
+}
+function retryRegistrationOutboxRead() {
+  refreshRegistrationOutbox();
+  if (registrationOutboxStatus.value === "unavailable")
+    error.value = registrationOutboxMessage.value;
 }
 async function run(fn: () => Promise<void>) {
   error.value = "";
@@ -716,7 +987,10 @@ async function refresh() {
 function newBook() {
   cancelSearch();
   enriching.value = false;
-  pendingRegistration.value = null;
+  if (pendingRegistration.value) {
+    openPendingRegistration();
+    return;
+  }
   operationKey.value = crypto.randomUUID();
   registrationTarget.value = scope.value;
   fieldStates.value = createFieldStates();
@@ -725,9 +999,15 @@ function newBook() {
   metadataReviewMode.value = false;
   metadataReviewIdentity.value = "";
   metadataReviewStatus.value = "";
+  error.value =
+    registrationOutboxStatus.value === "ready"
+      ? ""
+      : registrationOutboxMessage.value;
   formOpen.value = true;
 }
 async function searchMetadata() {
+  if (registrationLookupBlocked.value) return;
+  reconcileRegistrationIdentity();
   const isbn = normalizeIsbn(form.value.isbn);
   if (!isbn) return;
   const identity = `isbn:${isbn}`;
@@ -753,6 +1033,8 @@ async function searchMetadata() {
       : "Nenhum resultado. Seus dados manuais foram mantidos.";
 }
 async function findExternal() {
+  if (registrationLookupBlocked.value) return;
+  reconcileRegistrationIdentity();
   metadataReviewMode.value = false;
   metadataReviewIdentity.value = "";
   metadataReviewStatus.value = "";
@@ -761,6 +1043,7 @@ async function findExternal() {
 async function find(
   queryValue = external.value,
 ): Promise<"completed" | "cancelled" | "coalesced"> {
+  if (registrationLookupBlocked.value) return "cancelled";
   const query = trimIsbnWhitespace(queryValue);
   const rawIsbn = query.toLowerCase().startsWith("isbn:")
     ? trimIsbnWhitespace(query.slice(5))
@@ -803,6 +1086,7 @@ async function find(
   return result;
 }
 async function useCandidate(candidate: SearchCandidate) {
+  if (registrationLookupBlocked.value) return;
   if (metadataReviewMode.value) {
     cancelSearch();
     applyCandidateForReview(candidate);
@@ -909,10 +1193,31 @@ async function useCandidate(candidate: SearchCandidate) {
   }
 }
 async function save() {
-  if (enriching.value) return;
+  if (enriching.value || busy.value) return;
   await run(async () => {
-    const payload = bibliographicPayload();
-    if (!pendingRegistration.value) {
+    let context = registrationContext.value;
+    if (!context) {
+      registrationOutboxStatus.value = "no-context";
+      throw new Error(registrationOutboxMessage.value);
+    }
+    if (registrationOutboxStatus.value === "unavailable") {
+      refreshRegistrationOutbox();
+      context = registrationContext.value;
+      if (!context) {
+        registrationOutboxStatus.value = "no-context";
+        throw new Error(registrationOutboxMessage.value);
+      }
+    }
+
+    let envelope = pendingRegistration.value;
+    if (
+      registrationOutboxStatus.value !== "ready" &&
+      registrationOutboxStatus.value !== "pending"
+    )
+      throw new Error(registrationOutboxMessage.value);
+
+    if (!envelope) {
+      reconcileRegistrationIdentity();
       let existing: Book | undefined;
       if (form.value.isbn) {
         const data = await api<{ items: Book[] }>(
@@ -924,6 +1229,11 @@ async function save() {
         );
       }
       if (
+        registrationContext.value?.userId !== context.userId ||
+        registrationContext.value?.libraryId !== context.libraryId
+      )
+        return;
+      if (
         existing &&
         !confirm(
           registrationTarget.value === "wishlist"
@@ -934,32 +1244,77 @@ async function save() {
         )
       )
         return;
-      pendingRegistration.value = {
-        key: operationKey.value,
-        target: registrationTarget.value,
-        book: payload,
-        existing_book_id: existing?.id || null,
-        location_id:
-          registrationTarget.value === "collection" ? copyLocation.value : null,
-        acquired_on:
-          registrationTarget.value === "collection"
-            ? acquired.value || null
-            : null,
-      };
+      const registration = registrationBody(existing?.id || null);
+      envelope = createRegistrationEnvelope(context, registration);
+      if (!envelope)
+        throw new Error("Não foi possível validar o cadastro antes de salvar.");
+      const stored = writeRegistrationOutbox(
+        registrationStorage(),
+        context,
+        envelope,
+      );
+      if (stored !== "stored") {
+        registrationOutboxStatus.value =
+          stored === "invalid" ? "corrupt" : "unavailable";
+        throw new Error(
+          "Não foi possível preparar o salvamento com segurança.",
+        );
     }
+      pendingRegistration.value = envelope;
+      registrationOutboxStatus.value = "pending";
+    } else if (registrationOutboxStatus.value !== "pending") {
+      throw new Error(registrationOutboxMessage.value);
+    }
+
+    if (
+      registrationContext.value?.userId !== context.userId ||
+      registrationContext.value?.libraryId !== context.libraryId
+    )
+      return;
     try {
-      await post("/registrations", pendingRegistration.value);
+      await api("/registrations", {
+        method: "POST",
+        body: envelope.body,
+      });
     } catch (e) {
-      if (e instanceof ApiError && e.status && e.status < 500)
+      const stillSameContext =
+        registrationContext.value?.userId === context.userId &&
+        registrationContext.value?.libraryId === context.libraryId;
+      if (registrationErrorNeedsCatalogCheck(e)) {
+        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
+      } else if (isDefinitiveRegistrationRejection(e)) {
+        const removed = clearRegistrationOutbox(registrationStorage(), context);
+        if (stillSameContext) {
+          if (removed) {
         pendingRegistration.value = null;
+            registrationOutboxStatus.value = "ready";
+            operationKey.value = crypto.randomUUID();
+          } else registrationOutboxStatus.value = "cleanup";
+        }
+      }
       throw e;
     }
+
+    const removed = clearRegistrationOutbox(registrationStorage(), context);
+    const stillSameContext =
+      registrationContext.value?.userId === context.userId &&
+      registrationContext.value?.libraryId === context.libraryId;
+    if (stillSameContext) {
+      if (removed) {
     pendingRegistration.value = null;
+        registrationOutboxStatus.value = "ready";
     operationKey.value = crypto.randomUUID();
+      } else registrationOutboxStatus.value = "cleanup";
+    }
     message.value =
       registrationTarget.value === "wishlist"
         ? "Livro adicionado aos desejados."
         : "Exemplar cadastrado.";
+    if (stillSameContext && !removed) {
+      error.value = registrationOutboxMessage.value;
+      await load();
+      return;
+    }
     if (camera.value) {
       fieldStates.value = createFieldStates();
       form.value = blank();
@@ -1106,6 +1461,46 @@ onUnmounted(() => {
 });
 </script>
 <template>
+  <div
+    v-if="registrationOutboxStatus === 'pending'"
+    class="notice registration-recovery"
+    role="status"
+    aria-live="polite"
+  >
+    <span>{{ registrationOutboxMessage }}</span>
+    <Button
+      label="Retomar cadastro"
+      type="button"
+      text
+      @click="openPendingRegistration"
+    />
+  </div>
+  <div
+    v-else-if="
+      registrationOutboxStatus !== 'ready' &&
+      registrationOutboxStatus !== 'no-context'
+    "
+    class="notice registration-recovery"
+    role="alert"
+  >
+    <span>{{ registrationOutboxMessage }}</span>
+    <Button
+      v-if="
+        ['reconcile', 'corrupt', 'cleanup'].includes(registrationOutboxStatus)
+      "
+      label="Conferi o catálogo; descartar pendência"
+      type="button"
+      text
+      @click="discardRegistrationAfterCatalogCheck"
+    />
+    <Button
+      v-if="registrationOutboxStatus === 'unavailable'"
+      label="Tentar verificar novamente"
+      type="button"
+      text
+      @click="retryRegistrationOutboxRead"
+    />
+  </div>
   <CatalogToolbar
     v-model:order="order"
     v-model:query="q"
@@ -1390,11 +1785,12 @@ onUnmounted(() => {
           v-model="external"
           placeholder="Buscar por título, autor ou ISBN"
           aria-label="Buscar em APIs"
+          :disabled="registrationLookupBlocked"
         /><Button
           label="Buscar dados"
           type="submit"
           :loading="searching && !metadataReviewMode"
-          :disabled="searching"
+          :disabled="searching || registrationLookupBlocked"
         />
       </form>
     </template>
@@ -1415,6 +1811,7 @@ onUnmounted(() => {
       <div v-for="(candidate, i) in candidates" :key="i" role="listitem">
         <button
           type="button"
+          :disabled="registrationLookupBlocked"
           class="loan-row"
           style="
             width: 100%;
@@ -1456,16 +1853,16 @@ onUnmounted(() => {
         >
       </div>
     </div>
-    <p v-if="pendingRegistration" class="notice">
-      Uma tentativa está aguardando confirmação. Salvar novamente repete a mesma
-      operação com segurança.
+    <p v-if="pendingRegistration" class="notice" role="status">
+      Esta tentativa está bloqueada para edição. “Tentar novamente” repete o
+      mesmo corpo e a mesma chave.
     </p>
     <form class="fields" @submit.prevent="save">
+      <fieldset :disabled="registrationFieldsLocked" style="display: contents">
       <label
         >Salvar em<select
           v-model="registrationTarget"
           aria-label="Destino do cadastro"
-          :disabled="!!pendingRegistration"
         >
           <option value="collection">Acervo — já possuo</option>
           <option value="wishlist">Desejados — quero adquirir</option>
@@ -1550,7 +1947,8 @@ onUnmounted(() => {
           maxlength="10049"
           rows="4"
         /><small class="muted"
-          >Um assunto por linha, até 50 assuntos com 200 caracteres cada.</small
+            >Um assunto por linha, até 50 assuntos com 200 caracteres
+            cada.</small
         ></label
       >
       <MetadataFieldReview
@@ -1570,12 +1968,18 @@ onUnmounted(() => {
               id="registration-isbn"
               v-model="form.isbn"
               aria-describedby="isbn-lookup-hint"
+                :disabled="registrationFieldsLocked"
+                @blur="reconcileRegistrationIdentity"
             />
             <Button
               label="Buscar metadados"
               type="button"
               :loading="searching && metadataReviewMode"
-              :disabled="!normalizeIsbn(form.isbn) || searching"
+                :disabled="
+                  !normalizeIsbn(form.isbn) ||
+                  searching ||
+                  registrationLookupBlocked
+                "
               @click="searchMetadata"
             />
           </span>
@@ -1700,12 +2104,20 @@ onUnmounted(() => {
             >Em branco, usamos a data do cadastro.</small
           ></label
         ></template
-      ><Button
+        >
+      </fieldset>
+      <Button
         type="submit"
-        :label="camera ? 'Salvar e continuar' : 'Salvar'"
+        :label="
+          pendingRegistration
+            ? 'Tentar novamente'
+            : camera
+              ? 'Salvar e continuar'
+              : 'Salvar'
+        "
         class="primary"
         :loading="busy || enriching"
-        :disabled="enriching"
+        :disabled="enriching || busy || !registrationCanSubmit"
       /></form
   ></Dialog>
 </template>

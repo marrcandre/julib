@@ -65,6 +65,8 @@ async function mockRegistrationApi(page, searchResponse: SearchResponse) {
           email: "test@example.com",
           technical: false,
           library: "Teste",
+          libraries: [{ id: 7, name: "Teste", role: "admin" }],
+          can_create_libraries: false,
           csrf: "test",
           avatar_url: "",
         },
@@ -246,6 +248,68 @@ test("invalid ISBN does not search and an empty result preserves the manual form
   expect(calls.uploads).toBe(0);
 });
 
+test("equivalent ISBN formatting keeps accepted metadata and a new ISBN restores manual baselines", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, {});
+  const dialog = await openRegistration(page, "Cadastro manual");
+  const isbnInput = dialog.getByLabel("ISBN", { exact: true });
+  const title = dialog.getByLabel("Título *", { exact: true });
+  const cover = dialog.getByLabel("URL da capa (HTTPS)", { exact: true });
+  await title.fill("Meu título manual");
+  await cover.fill("https://covers.example.test/manual.jpg");
+  await isbnInput.fill(isbn);
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await dialog.getByRole("button", { name: /Título do catálogo/ }).click();
+  await dialog
+    .getByRole("button", { name: "Aceitar todas as sugestões" })
+    .click();
+  await expect(title).toHaveValue("Título do catálogo");
+  await expect(cover).toHaveValue(coverUrl);
+
+  await isbnInput.fill("978-0-261-10221-7");
+  await isbnInput.blur();
+  await expect(title).toHaveValue("Título do catálogo");
+  await expect(cover).toHaveValue(coverUrl);
+
+  await isbnInput.fill("9780306406157");
+  await expect(title).toHaveValue("Título do catálogo");
+  await isbnInput.blur();
+  await expect(title).toHaveValue("Meu título manual");
+  await expect(cover).toHaveValue("https://covers.example.test/manual.jpg");
+  await expect.poll(() => calls.searches.length).toBe(1);
+
+  await isbnInput.fill(isbn);
+  await isbnInput.blur();
+  await expect(title).toHaveValue("Meu título manual");
+  await expect(cover).toHaveValue("https://covers.example.test/manual.jpg");
+});
+
+test("changing ISBN suspends pending suggestions even if the original identity returns before blur", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, {});
+  const dialog = await openRegistration(page, "Cadastro manual");
+  const title = dialog.getByLabel("Título *", { exact: true });
+  const isbnInput = dialog.getByLabel("ISBN", { exact: true });
+  await title.fill("Meu título manual");
+  await isbnInput.fill(isbn);
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await dialog.getByRole("button", { name: /Título do catálogo/ }).click();
+  await expect(dialog.getByText(/sugestão pendente/)).toBeVisible();
+
+  await isbnInput.fill("9780306406157");
+  await expect(dialog.getByText(/sugestão pendente/)).toHaveCount(0);
+  await expect(title).toHaveValue("Meu título manual");
+  await isbnInput.fill(isbn);
+  await isbnInput.blur();
+  await expect(dialog.getByText(/sugestão pendente/)).toHaveCount(0);
+  await expect(title).toHaveValue("Meu título manual");
+  await expect.poll(() => calls.searches.length).toBe(1);
+});
+
 test("search errors leave manual metadata intact and report a status", async ({
   page,
 }) => {
@@ -284,6 +348,8 @@ test("a canceled metadata search does not announce an empty result", async ({
           email: "test@example.com",
           technical: false,
           library: "Teste",
+          libraries: [{ id: 7, name: "Teste", role: "admin" }],
+          can_create_libraries: false,
           csrf: "test",
           avatar_url: "",
         },

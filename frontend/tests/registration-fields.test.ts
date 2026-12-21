@@ -261,6 +261,27 @@ it("restores a manual baseline when an external field identity is invalidated", 
   });
 });
 
+it("restores the manual provenance with its baseline after an ISBN change", () => {
+  const manualProvenance = { ...google, source: "manual", source_id: "" };
+  const manual = {
+    origin: "manual" as const,
+    provenance: manualProvenance,
+  };
+  const accepted = acceptSuggestion(
+    stageSuggestion(manual, {
+      value: "Título externo",
+      provenance: google,
+      identity: "isbn:9780261102217",
+    }),
+    "Meu título manual",
+  );
+
+  expect(invalidateFieldIdentity(accepted.state, accepted.value, "")).toEqual({
+    state: manual,
+    value: "Meu título manual",
+  });
+});
+
 it("normalizes duplicate authors by whitespace and case, preserving first spelling", () => {
   expect(
     normalizeAuthors([
