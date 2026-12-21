@@ -4,6 +4,7 @@ import {
   createRegistrationEnvelope,
   isValidRegistrationReceipt,
   markRegistrationReconciliation,
+  prepareRegistrationAttempt,
   readRegistrationOutbox,
   readRegistrationReconciliation,
   registrationOutboxKey,
@@ -76,10 +77,16 @@ it("stores one exact registration snapshot under its user and library scope", ()
   expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "empty" });
 });
 
-it("persists reconciliation separately and associates it with the operation key", () => {
+it("marks an attempt separately and can promote it to reconciliation for its operation key", () => {
   const storage = memoryStorage();
   const envelope = createRegistrationEnvelope(context, registration)!;
   expect(writeRegistrationOutbox(storage, context, envelope)).toBe("stored");
+  expect(prepareRegistrationAttempt(storage, context, envelope)).toBe("stored");
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "attempted",
+    key: envelope.key,
+  });
+  expect(prepareRegistrationAttempt(storage, context, envelope)).toBe("stored");
   expect(markRegistrationReconciliation(storage, context, envelope)).toBe(
     "stored",
   );
@@ -87,6 +94,9 @@ it("persists reconciliation separately and associates it with the operation key"
     kind: "marked",
     key: envelope.key,
   });
+  expect(prepareRegistrationAttempt(storage, context, envelope)).toBe(
+    "invalid",
+  );
   expect(JSON.parse(storage.getItem(registrationOutboxKey(context))!)).toEqual(
     envelope,
   );
@@ -111,7 +121,7 @@ it("preserves the exact envelope and blocks POST if the attempt marker cannot be
   };
   expect(writeRegistrationOutbox(storage, context, envelope)).toBe("stored");
 
-  expect(markRegistrationReconciliation(storage, context, envelope)).toBe(
+  expect(prepareRegistrationAttempt(storage, context, envelope)).toBe(
     "unavailable",
   );
   expect(readRegistrationOutbox(storage, context)).toEqual({
@@ -128,6 +138,7 @@ it("retains a reconciliation marker when removing the envelope fails", () => {
   const base = memoryStorage();
   const envelope = createRegistrationEnvelope(context, registration)!;
   expect(writeRegistrationOutbox(base, context, envelope)).toBe("stored");
+  expect(prepareRegistrationAttempt(base, context, envelope)).toBe("stored");
   expect(markRegistrationReconciliation(base, context, envelope)).toBe(
     "stored",
   );
@@ -156,6 +167,7 @@ it("keeps reconciliation blocked across reload when marker removal fails", () =>
   const base = memoryStorage();
   const envelope = createRegistrationEnvelope(context, registration)!;
   expect(writeRegistrationOutbox(base, context, envelope)).toBe("stored");
+  expect(prepareRegistrationAttempt(base, context, envelope)).toBe("stored");
   expect(markRegistrationReconciliation(base, context, envelope)).toBe(
     "stored",
   );
@@ -181,6 +193,7 @@ it("does not clear a replacement envelope when an older request completes", () =
   const storage = memoryStorage();
   const first = createRegistrationEnvelope(context, registration)!;
   expect(writeRegistrationOutbox(storage, context, first)).toBe("stored");
+  expect(prepareRegistrationAttempt(storage, context, first)).toBe("stored");
   expect(markRegistrationReconciliation(storage, context, first)).toBe(
     "stored",
   );
@@ -192,7 +205,7 @@ it("does not clear a replacement envelope when an older request completes", () =
     book: { ...registration.book, title: "Cadastro substituto" },
   })!;
   expect(writeRegistrationOutbox(storage, context, replacement)).toBe("stored");
-  expect(markRegistrationReconciliation(storage, context, replacement)).toBe(
+  expect(prepareRegistrationAttempt(storage, context, replacement)).toBe(
     "stored",
   );
 
@@ -202,7 +215,7 @@ it("does not clear a replacement envelope when an older request completes", () =
     envelope: replacement,
   });
   expect(readRegistrationReconciliation(storage, context)).toEqual({
-    kind: "marked",
+    kind: "attempted",
     key: replacement.key,
   });
 });
@@ -215,6 +228,16 @@ it("rejects malformed reconciliation markers without deleting them", () => {
     kind: "invalid",
   });
   expect(storage.getItem(markerKey)).not.toBeNull();
+});
+
+it("treats the earlier marker shape as confirmed reconciliation", () => {
+  const storage = memoryStorage();
+  const markerKey = registrationReconciliationKey(context);
+  storage.setItem(markerKey, JSON.stringify({ version: 1, key }));
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "marked",
+    key,
+  });
 });
 
 it("accepts only registration receipts coherent with the requested target", () => {

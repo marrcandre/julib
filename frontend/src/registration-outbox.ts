@@ -17,6 +17,7 @@ export type RegistrationOutboxRead =
 export type RegistrationOutboxWrite = "stored" | "invalid" | "unavailable";
 export type RegistrationReconciliationRead =
   | { kind: "empty" }
+  | { kind: "attempted"; key: string }
   | { kind: "marked"; key: string }
   | { kind: "invalid" }
   | { kind: "unavailable" };
@@ -92,6 +93,41 @@ export function registrationReconciliationKey(
   return `julib:registration-reconcile:v1:${context.userId}:${context.libraryId}`;
 }
 
+export function prepareRegistrationAttempt(
+  storage: RegistrationOutboxStorage | null,
+  context: RegistrationContext,
+  envelope: RegistrationEnvelope,
+): RegistrationReconciliationWrite {
+  if (!storage) return "unavailable";
+  if (
+    !validId(context.userId) ||
+    !validId(context.libraryId) ||
+    !validEnvelope(envelope, context)
+  )
+    return "invalid";
+  const current = readRegistrationOutbox(storage, context);
+  if (current.kind === "unavailable") return "unavailable";
+  if (
+    current.kind !== "valid" ||
+    JSON.stringify(current.envelope) !== JSON.stringify(envelope)
+  )
+    return "invalid";
+  const existingMarker = readRegistrationReconciliation(storage, context);
+  if (existingMarker.kind === "unavailable") return "unavailable";
+  if (
+    existingMarker.kind === "attempted" &&
+    existingMarker.key === envelope.key
+  )
+    return "stored";
+  if (existingMarker.kind !== "empty") return "invalid";
+  return writeRegistrationReconciliationMarker(
+    storage,
+    context,
+    envelope.key,
+    "attempted",
+  );
+}
+
 export function markRegistrationReconciliation(
   storage: RegistrationOutboxStorage | null,
   context: RegistrationContext,
@@ -113,14 +149,37 @@ export function markRegistrationReconciliation(
     return "invalid";
   const existingMarker = readRegistrationReconciliation(storage, context);
   if (existingMarker.kind === "unavailable") return "unavailable";
-  if (existingMarker.kind !== "empty") return "invalid";
+  if (existingMarker.kind === "marked" && existingMarker.key === envelope.key)
+    return "stored";
+  if (
+    existingMarker.kind !== "attempted" ||
+    existingMarker.key !== envelope.key
+  )
+    return "invalid";
+  return writeRegistrationReconciliationMarker(
+    storage,
+    context,
+    envelope.key,
+    "reconcile",
+  );
+}
+
+function writeRegistrationReconciliationMarker(
+  storage: RegistrationOutboxStorage,
+  context: RegistrationContext,
+  key: string,
+  state: "attempted" | "reconcile",
+): RegistrationReconciliationWrite {
   try {
     storage.setItem(
       registrationReconciliationKey(context),
-      JSON.stringify({ version: 1, key: envelope.key }),
+      JSON.stringify({ version: 1, key, state }),
     );
     const saved = readRegistrationReconciliation(storage, context);
-    return saved.kind === "marked" && saved.key === envelope.key
+    return (state === "attempted" &&
+      saved.kind === "attempted" &&
+      saved.key === key) ||
+      (state === "reconcile" && saved.kind === "marked" && saved.key === key)
       ? "stored"
       : saved.kind === "invalid"
         ? "invalid"
@@ -140,7 +199,11 @@ export function clearRegistrationReconciliation(
   if (current.kind !== "valid" || current.envelope.key !== key) return false;
   const marker = readRegistrationReconciliation(storage, context);
   if (marker.kind === "empty") return true;
-  if (marker.kind !== "marked" || marker.key !== key) return false;
+  if (
+    (marker.kind !== "attempted" && marker.kind !== "marked") ||
+    marker.key !== key
+  )
+    return false;
   try {
     storage.removeItem(registrationReconciliationKey(context));
     return readRegistrationReconciliation(storage, context).kind === "empty";
@@ -166,13 +229,18 @@ export function readRegistrationReconciliation(
     const marker: unknown = JSON.parse(raw);
     if (
       !isRecord(marker) ||
-      !hasOnlyKeys(marker, ["version", "key"]) ||
+      !hasOnlyKeys(marker, ["version", "key", "state"]) ||
       marker.version !== 1 ||
       typeof marker.key !== "string" ||
       !uuidPattern.test(marker.key)
     )
       return { kind: "invalid" };
-    return { kind: "marked", key: marker.key };
+    if (!("state" in marker)) return { kind: "marked", key: marker.key };
+    if (marker.state === "attempted")
+      return { kind: "attempted", key: marker.key };
+    if (marker.state === "reconcile")
+      return { kind: "marked", key: marker.key };
+    return { kind: "invalid" };
   } catch {
     return { kind: "invalid" };
   }
@@ -265,7 +333,11 @@ export function clearRegistrationOutbox(
     const marker = readRegistrationReconciliation(storage, context);
     if (marker.kind === "invalid" || marker.kind === "unavailable")
       return false;
-    if (marker.kind === "marked" && marker.key !== expectedKey) return false;
+    if (
+      (marker.kind === "attempted" || marker.kind === "marked") &&
+      marker.key !== expectedKey
+    )
+      return false;
   }
   try {
     storage.removeItem(registrationOutboxKey(context));

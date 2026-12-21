@@ -84,6 +84,7 @@ import {
   createRegistrationEnvelope,
   isValidRegistrationReceipt,
   markRegistrationReconciliation,
+  prepareRegistrationAttempt,
   readRegistrationReconciliation,
   readRegistrationOutbox,
   registrationOutboxKey,
@@ -411,7 +412,10 @@ function refreshRegistrationOutbox() {
     context,
   );
   if (result.kind === "empty") {
-    if (reconciliation.kind === "marked") {
+    if (
+      reconciliation.kind === "attempted" ||
+      reconciliation.kind === "marked"
+    ) {
       registrationOutboxStatus.value = "reconcile";
     } else if (reconciliation.kind === "invalid") {
       registrationOutboxStatus.value = "corrupt";
@@ -420,8 +424,21 @@ function refreshRegistrationOutbox() {
     } else registrationOutboxStatus.value = "ready";
   } else if (result.kind === "valid") {
     pendingRegistration.value = result.envelope;
-    registrationOutboxStatus.value =
-      reconciliation.kind === "empty" ? "pending" : "reconcile";
+    if (
+      reconciliation.kind === "empty" ||
+      (reconciliation.kind === "attempted" &&
+        reconciliation.key === result.envelope.key)
+    ) {
+      registrationOutboxStatus.value = "pending";
+    } else if (
+      reconciliation.kind === "marked" &&
+      reconciliation.key === result.envelope.key
+    ) {
+      registrationOutboxStatus.value = "reconcile";
+    } else {
+      registrationOutboxStatus.value =
+        reconciliation.kind === "unavailable" ? "unavailable" : "corrupt";
+    }
     operationKey.value = result.envelope.key;
   } else {
     registrationOutboxStatus.value =
@@ -1309,7 +1326,7 @@ async function save() {
     }
 
     if (!registrationAttemptActive(context, generation)) return;
-    const marked = markRegistrationReconciliation(
+    const marked = prepareRegistrationAttempt(
       registrationStorage(),
       context,
       envelope,
@@ -1342,11 +1359,21 @@ async function save() {
         registrationContext.value?.userId === context.userId &&
         registrationContext.value?.libraryId === context.libraryId;
       if (registrationErrorNeedsCatalogCheck(e)) {
+        markRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope,
+        );
         if (stillSameContext) registrationOutboxStatus.value = "reconcile";
       } else if (
         replayedPendingOperation &&
         isDefinitiveRegistrationRejection(e)
       ) {
+        markRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope,
+        );
         if (stillSameContext) registrationOutboxStatus.value = "reconcile";
       } else if (isDefinitiveRegistrationRejection(e)) {
         const removed = clearRegistrationOutbox(

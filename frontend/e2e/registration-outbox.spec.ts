@@ -98,6 +98,52 @@ test("temporary failure keeps the exact operation across close and reopen", asyn
   expect(requests[1]).toBe(requests[0]);
 });
 
+test("reload during an unresolved POST keeps explicit same-key replay available", async ({
+  page,
+}) => {
+  let releaseFirst!: () => void;
+  const firstResponseGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const requests = await mockApi(page, [
+    { status: 200, gate: firstResponseGate },
+    { status: 200 },
+  ]);
+  await page.goto("/livros");
+  const dialog = await openManualRegistration(page);
+  await enterManualBook(dialog, "Retry após recarga em andamento");
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await expect.poll(() => requests.length).toBe(1);
+  const originalBody = requests[0];
+  await page.evaluate(() => {
+    const original = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (name) {
+      if (name.startsWith("julib:registration-reconcile:"))
+        throw new Error("registration marker cannot be cleared");
+      original.call(this, name);
+    };
+  });
+
+  await page.reload();
+  expect(
+    await page.evaluate(() =>
+      sessionStorage.getItem("julib:registration-reconcile:v1:1:7"),
+    ),
+  ).not.toBeNull();
+  await expect(
+    page.getByRole("button", { name: "Retomar cadastro" }),
+  ).toBeVisible();
+  releaseFirst();
+  const resumed = await openManualRegistration(page);
+  await expect(resumed.getByLabel("Título *", { exact: true })).toHaveValue(
+    "Retry após recarga em andamento",
+  );
+  await resumed.getByRole("button", { name: "Tentar novamente" }).click();
+  await expect(resumed).not.toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toBe(originalBody);
+});
+
 test("a definitive validation rejection clears the snapshot for a corrected operation", async ({
   page,
 }) => {
@@ -223,7 +269,7 @@ test("a receipt fingerprint conflict requires catalog reconciliation", async ({
   expect(requests).toHaveLength(1);
 });
 
-test("a reconciliation remains blocked after all later storage writes fail", async ({
+test("a conflict with failed marker promotion can only replay the exact operation", async ({
   page,
 }) => {
   let releaseConflict!: () => void;
@@ -236,6 +282,11 @@ test("a reconciliation remains blocked after all later storage writes fail", asy
       detail:
         "Esta operação já foi concluída com outros dados. Abra um novo cadastro.",
       gate: conflictGate,
+    },
+    {
+      status: 409,
+      detail:
+        "Esta operação já foi concluída com outros dados. Abra um novo cadastro.",
     },
   ]);
   await page.goto("/livros");
@@ -251,7 +302,10 @@ test("a reconciliation remains blocked after all later storage writes fail", asy
   await page.evaluate(() => {
     const original = Storage.prototype.setItem;
     Storage.prototype.setItem = function (name, value) {
-      if (name.startsWith("julib:registration:"))
+      if (
+        name.startsWith("julib:registration:") ||
+        name.startsWith("julib:registration-reconcile:")
+      )
         throw new Error("registration storage is now read-only");
       original.call(this, name, value);
     };
@@ -261,7 +315,9 @@ test("a reconciliation remains blocked after all later storage writes fail", asy
   await conflictResponse;
   await expect(page.getByText(/confira o catálogo/i)).toBeVisible();
   await page.reload();
-  await expect(page.getByText(/confira o catálogo/i)).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Retomar cadastro" }),
+  ).toBeVisible();
   const storedEnvelope = await page.evaluate(() =>
     sessionStorage.getItem("julib:registration:v1:1:7"),
   );
@@ -273,7 +329,27 @@ test("a reconciliation remains blocked after all later storage writes fail", asy
         sessionStorage.getItem("julib:registration-reconcile:v1:1:7") || "null",
       ),
     ),
-  ).toMatchObject({ version: 1, key: JSON.parse(requests[0]).key });
+  ).toMatchObject({
+    version: 1,
+    key: JSON.parse(requests[0]).key,
+    state: "attempted",
+  });
+  const resumed = await openManualRegistration(page);
+  await resumed.getByRole("button", { name: "Tentar novamente" }).click();
+  await expect(page.getByText(/confira o catálogo/i)).toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toBe(requests[0]);
+  expect(
+    await page.evaluate(() =>
+      JSON.parse(
+        sessionStorage.getItem("julib:registration-reconcile:v1:1:7") || "null",
+      ),
+    ),
+  ).toMatchObject({
+    version: 1,
+    key: JSON.parse(requests[0]).key,
+    state: "reconcile",
+  });
 });
 
 test("a late success cannot remove a replacement registration in the same library", async ({
@@ -291,6 +367,11 @@ test("a late success cannot remove a replacement registration in the same librar
     page,
     [
       { status: 200, gate: oldSuccessGate },
+      {
+        status: 409,
+        detail:
+          "Esta operação já foi concluída com outros dados. Abra um novo cadastro.",
+      },
       { status: 200, gate: newSuccessGate },
     ],
     [
@@ -322,10 +403,15 @@ test("a late success cannot remove a replacement registration in the same librar
   await switchLibrary("Biblioteca B", 8);
   await switchLibrary("Biblioteca A", 7);
   await expect(
-    page.getByRole("button", {
-      name: "Conferi o catálogo; descartar pendência",
-    }),
+    page.getByRole("button", { name: "Retomar cadastro" }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Retomar cadastro" }).click();
+  dialog = page.getByRole("dialog", { name: "Cadastrar livro" });
+  await dialog.getByRole("button", { name: "Tentar novamente" }).click();
+  await expect(page.getByText(/confira o catálogo/i)).toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toBe(requests[0]);
+  await page.keyboard.press("Escape");
   await page
     .getByRole("button", {
       name: "Conferi o catálogo; descartar pendência",
@@ -334,7 +420,7 @@ test("a late success cannot remove a replacement registration in the same librar
   dialog = await openManualRegistration(page);
   await enterManualBook(dialog, "Operação substituta de A");
   await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
-  await expect.poll(() => requests.length).toBe(2);
+  await expect.poll(() => requests.length).toBe(3);
 
   const oldSuccess = waitForRegistrationResponse();
   releaseOldSuccess();
@@ -344,14 +430,18 @@ test("a late success cannot remove a replacement registration in the same librar
     sessionStorage.getItem("julib:registration:v1:1:7"),
   );
   expect(replacementEnvelope).not.toBeNull();
-  expect(JSON.parse(replacementEnvelope!).body).toBe(requests[1]);
+  expect(JSON.parse(replacementEnvelope!).body).toBe(requests[2]);
   expect(
     await page.evaluate(() =>
       JSON.parse(
         sessionStorage.getItem("julib:registration-reconcile:v1:1:7") || "null",
       ),
     ),
-  ).toMatchObject({ version: 1, key: JSON.parse(requests[1]).key });
+  ).toMatchObject({
+    version: 1,
+    key: JSON.parse(requests[2]).key,
+    state: "attempted",
+  });
 
   const newSuccess = waitForRegistrationResponse();
   releaseNewSuccess();
