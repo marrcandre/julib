@@ -66,10 +66,11 @@
 
 **Interfaces:** sidecar transitório por campo para origem, proveniência, identidade da consulta, baseline manual e sugestão pendente; um único valor atual no formulário. Backend rejeita chaves de proveniência desconhecidas e valida forma, valores e associação de URL/campo, permitindo apenas os campos externos compatíveis.
 
-- [ ] Escrever testes backend para proveniência incoerente, chave/shape desconhecido e proveniência válida.
-- [ ] Escrever testes frontend para campo vazio, valor manual, sugestão, aceitar/manter/desfazer e edição manual que remove fonte externa.
-- [ ] Deduplicar autores por trim/espaços/casefold conservando ordem e primeira grafia; não unir listas conflitantes nem tocar tags.
-- [ ] Executar pytest de proveniência/schema e Vitest do formulário.
+- [x] Escrever testes backend para proveniência incoerente, chave/shape desconhecido e proveniência válida.
+- [x] Escrever testes frontend para campo vazio, valor manual, sugestão, aceitar/manter/desfazer e edição manual que remove fonte externa.
+- [x] Deduplicar autores por trim/espaços/casefold conservando ordem e primeira grafia; não unir listas conflitantes nem tocar tags.
+- [x] Executar pytest de proveniência/schema e Vitest do formulário.
+- [x] Revisão técnica independente final aprovada em `5191a3e..a275dc8`, sem achados pendentes.
 
 ### Task 4: T4 — Busca e revisão no cadastro
 
