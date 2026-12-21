@@ -15,6 +15,11 @@ export type RegistrationOutboxRead =
   | { kind: "invalid" }
   | { kind: "unavailable" };
 export type RegistrationOutboxWrite = "stored" | "invalid" | "unavailable";
+export type RegistrationReconciliationRead =
+  | { kind: "empty" }
+  | { kind: "marked"; key: string }
+  | { kind: "invalid" }
+  | { kind: "unavailable" };
 export type RegistrationOutboxStorage = Pick<
   Storage,
   "getItem" | "setItem" | "removeItem"
@@ -73,6 +78,83 @@ export function registrationOutboxKey(context: RegistrationContext): string {
   if (!validId(context.userId) || !validId(context.libraryId))
     throw new Error("Invalid registration context");
   return `julib:registration:v1:${context.userId}:${context.libraryId}`;
+}
+
+export function registrationReconciliationKey(
+  context: RegistrationContext,
+): string {
+  if (!validId(context.userId) || !validId(context.libraryId))
+    throw new Error("Invalid registration context");
+  return `julib:registration-reconcile:v1:${context.userId}:${context.libraryId}`;
+}
+
+export function markRegistrationReconciliation(
+  storage: RegistrationOutboxStorage | null,
+  context: RegistrationContext,
+  key: string,
+): RegistrationOutboxWrite {
+  if (!storage) return "unavailable";
+  if (
+    !validId(context.userId) ||
+    !validId(context.libraryId) ||
+    !uuidPattern.test(key)
+  )
+    return "invalid";
+  try {
+    storage.setItem(
+      registrationReconciliationKey(context),
+      JSON.stringify({ version: 1, key }),
+    );
+    return "stored";
+  } catch {
+    return "unavailable";
+  }
+}
+
+export function readRegistrationReconciliation(
+  storage: RegistrationOutboxStorage | null,
+  context: RegistrationContext,
+): RegistrationReconciliationRead {
+  if (!storage || !validId(context.userId) || !validId(context.libraryId))
+    return { kind: "unavailable" };
+  let raw: string | null;
+  try {
+    raw = storage.getItem(registrationReconciliationKey(context));
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (raw === null) return { kind: "empty" };
+  try {
+    const marker: unknown = JSON.parse(raw);
+    if (
+      !isRecord(marker) ||
+      !hasOnlyKeys(marker, ["version", "key"]) ||
+      marker.version !== 1 ||
+      typeof marker.key !== "string" ||
+      !uuidPattern.test(marker.key)
+    )
+      return { kind: "invalid" };
+    return { kind: "marked", key: marker.key };
+  } catch {
+    return { kind: "invalid" };
+  }
+}
+
+export function isValidRegistrationReceipt(
+  value: unknown,
+  target: RegistrationIn["target"],
+  existingBookId: number | null = null,
+): boolean {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, ["book_id", "copy_id", "number"]) ||
+    !validId(value.book_id) ||
+    (existingBookId !== null && value.book_id !== existingBookId)
+  )
+    return false;
+  if (target === "wishlist")
+    return value.copy_id === null && value.number === null;
+  return validId(value.copy_id) && validId(value.number);
 }
 
 export function createRegistrationEnvelope(
@@ -135,6 +217,7 @@ export function clearRegistrationOutbox(
 ): boolean {
   if (!storage) return false;
   try {
+    storage.removeItem(registrationReconciliationKey(context));
     storage.removeItem(registrationOutboxKey(context));
     return true;
   } catch {

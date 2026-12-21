@@ -286,6 +286,34 @@ test("equivalent ISBN formatting keeps accepted metadata and a new ISBN restores
   await expect(cover).toHaveValue("https://covers.example.test/manual.jpg");
 });
 
+test("ISBN returned by text enrichment becomes the metadata identity", async ({
+  page,
+}) => {
+  const textCandidate = { ...candidate, isbn: "" };
+  const calls = await mockRegistrationApi(page, { body: [textCandidate] });
+  const dialog = await openRegistration(page);
+  const search = dialog.getByLabel("Buscar em APIs", { exact: true });
+  const isbnInput = dialog.getByLabel("ISBN", { exact: true });
+  const title = dialog.getByLabel("Título *", { exact: true });
+  const publisher = dialog.getByLabel("Editora", { exact: true });
+
+  await search.fill("Tolkien fantasia");
+  await dialog.getByRole("button", { name: "Buscar dados" }).click();
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await dialog.getByRole("button", { name: /Título do catálogo/ }).click();
+  await expect(isbnInput).toHaveValue(isbn);
+  await expect(publisher).toHaveValue("Editora do catálogo");
+
+  await isbnInput.fill("9780306406157");
+  await isbnInput.blur();
+
+  await expect(title).toHaveValue("");
+  await expect(publisher).toHaveValue("");
+  await expect(
+    dialog.getByLabel("Autores * (separe por ponto e vírgula)"),
+  ).toHaveValue("");
+});
+
 test("changing ISBN suspends pending suggestions even if the original identity returns before blur", async ({
   page,
 }) => {
@@ -308,6 +336,33 @@ test("changing ISBN suspends pending suggestions even if the original identity r
   await expect(dialog.getByText(/sugestão pendente/)).toHaveCount(0);
   await expect(title).toHaveValue("Meu título manual");
   await expect.poll(() => calls.searches.length).toBe(1);
+});
+
+test("equivalent ISBN formatting keeps pending metadata suggestions on blur", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, {});
+  const dialog = await openRegistration(page, "Cadastro manual");
+  const title = dialog.getByLabel("Título *", { exact: true });
+  const isbnInput = dialog.getByLabel("ISBN", { exact: true });
+  await title.fill("Meu título manual");
+  await isbnInput.fill(isbn);
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await dialog.getByRole("button", { name: /Título do catálogo/ }).click();
+
+  const titleSuggestion = dialog.getByRole("group", {
+    name: "Sugestão para Título",
+  });
+  await expect(titleSuggestion).toBeVisible();
+  await isbnInput.fill("978-0-261-10221-7");
+  await isbnInput.blur();
+
+  await expect(titleSuggestion).toBeVisible();
+  await expect(
+    titleSuggestion.getByRole("button", { name: "Usar sugestão" }),
+  ).toBeVisible();
+  await expect(title).toHaveValue("Meu título manual");
 });
 
 test("search errors leave manual metadata intact and report a status", async ({

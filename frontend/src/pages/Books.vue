@@ -81,6 +81,9 @@ import {
 import {
   clearRegistrationOutbox,
   createRegistrationEnvelope,
+  isValidRegistrationReceipt,
+  markRegistrationReconciliation,
+  readRegistrationReconciliation,
   readRegistrationOutbox,
   registrationOutboxKey,
   writeRegistrationOutbox,
@@ -394,15 +397,28 @@ function refreshRegistrationOutbox() {
     return;
   }
   const result = readRegistrationOutbox(registrationStorage(), context);
+  const reconciliation = readRegistrationReconciliation(
+    registrationStorage(),
+    context,
+  );
   if (result.kind === "empty") {
-    registrationOutboxStatus.value = "ready";
+    if (reconciliation.kind === "marked") {
+      registrationOutboxStatus.value = "reconcile";
+    } else if (reconciliation.kind === "invalid") {
+      registrationOutboxStatus.value = "corrupt";
+    } else if (reconciliation.kind === "unavailable") {
+      registrationOutboxStatus.value = "unavailable";
+    } else registrationOutboxStatus.value = "ready";
   } else if (result.kind === "valid") {
     pendingRegistration.value = result.envelope;
-    registrationOutboxStatus.value = "pending";
+    registrationOutboxStatus.value =
+      reconciliation.kind === "empty" ? "pending" : "reconcile";
     operationKey.value = result.envelope.key;
   } else {
     registrationOutboxStatus.value =
-      result.kind === "invalid" ? "corrupt" : "unavailable";
+      result.kind === "invalid" || reconciliation.kind === "invalid"
+        ? "corrupt"
+        : "unavailable";
   }
 }
 const registrationOutboxMessage = computed(() => {
@@ -423,15 +439,19 @@ const registrationOutboxMessage = computed(() => {
       return "";
   }
 });
-const registrationFieldsLocked = computed(() =>
-  ["pending", "reconcile", "corrupt", "cleanup"].includes(
-    registrationOutboxStatus.value,
-  ),
+const registrationFieldsLocked = computed(
+  () =>
+    busy.value ||
+    ["pending", "reconcile", "corrupt", "cleanup"].includes(
+      registrationOutboxStatus.value,
+    ),
 );
-const registrationLookupBlocked = computed(() =>
-  ["pending", "reconcile", "corrupt", "cleanup"].includes(
-    registrationOutboxStatus.value,
-  ),
+const registrationLookupBlocked = computed(
+  () =>
+    busy.value ||
+    ["pending", "reconcile", "corrupt", "cleanup"].includes(
+      registrationOutboxStatus.value,
+    ),
 );
 const registrationCanSubmit = computed(() =>
   ["ready", "pending"].includes(registrationOutboxStatus.value),
@@ -569,8 +589,6 @@ function reconcileRegistrationIdentity() {
         invalidated.value ?? (field === "page_count" ? null : "");
       nextStates[field] = invalidated.state;
       removedExternalMetadata = true;
-    } else {
-      nextStates[field] = rejectSuggestion(state);
     }
   }
   if (removedExternalMetadata) {
@@ -1164,6 +1182,10 @@ async function useCandidate(candidate: SearchCandidate) {
         authors: enrichedAuthors.join("; "),
         subjectsText: enrichedSubjects.join("\n"),
       };
+      const enrichedIsbn = normalizeIsbn(nextForm.isbn);
+      const enrichedIdentity = enrichedIsbn
+        ? `isbn:${enrichedIsbn}`
+        : candidateIdentity;
       applyingExternalFields = true;
       form.value = {
         ...nextForm,
@@ -1171,7 +1193,7 @@ async function useCandidate(candidate: SearchCandidate) {
       applyingExternalFields = false;
       fieldStates.value = fieldStatesFromExternalValues(
         enriched.provenance,
-        candidateIdentity,
+        enrichedIdentity,
         currentMetadataValues(),
       );
     }
@@ -1210,6 +1232,7 @@ async function save() {
     }
 
     let envelope = pendingRegistration.value;
+    const replayedPendingOperation = envelope !== null;
     if (
       registrationOutboxStatus.value !== "ready" &&
       registrationOutboxStatus.value !== "pending"
@@ -1272,15 +1295,41 @@ async function save() {
     )
       return;
     try {
-      await api("/registrations", {
+      const registration = JSON.parse(envelope.body) as RegistrationIn;
+      const receipt = await api<unknown>("/registrations", {
         method: "POST",
         body: envelope.body,
       });
+      if (
+        !isValidRegistrationReceipt(
+          receipt,
+          registration.target,
+          registration.existing_book_id,
+        )
+      )
+        throw new Error(
+          "A resposta do recibo não pôde ser validada. Confira o catálogo antes de continuar.",
+        );
     } catch (e) {
       const stillSameContext =
         registrationContext.value?.userId === context.userId &&
         registrationContext.value?.libraryId === context.libraryId;
       if (registrationErrorNeedsCatalogCheck(e)) {
+        markRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope.key,
+        );
+        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
+      } else if (
+        replayedPendingOperation &&
+        isDefinitiveRegistrationRejection(e)
+      ) {
+        markRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope.key,
+        );
         if (stillSameContext) registrationOutboxStatus.value = "reconcile";
       } else if (isDefinitiveRegistrationRejection(e)) {
         const removed = clearRegistrationOutbox(registrationStorage(), context);

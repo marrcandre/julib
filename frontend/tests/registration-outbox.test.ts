@@ -2,8 +2,12 @@ import { expect, it } from "vitest";
 import {
   clearRegistrationOutbox,
   createRegistrationEnvelope,
+  isValidRegistrationReceipt,
+  markRegistrationReconciliation,
   readRegistrationOutbox,
+  readRegistrationReconciliation,
   registrationOutboxKey,
+  registrationReconciliationKey,
   writeRegistrationOutbox,
   type RegistrationOutboxStorage,
 } from "../src/registration-outbox";
@@ -70,6 +74,71 @@ it("stores one exact registration snapshot under its user and library scope", ()
   ).toEqual({ kind: "empty" });
   expect(clearRegistrationOutbox(storage, context)).toBe(true);
   expect(readRegistrationOutbox(storage, context)).toEqual({ kind: "empty" });
+});
+
+it("persists reconciliation separately and associates it with the operation key", () => {
+  const storage = memoryStorage();
+  const envelope = createRegistrationEnvelope(context, registration)!;
+  expect(writeRegistrationOutbox(storage, context, envelope)).toBe("stored");
+  expect(markRegistrationReconciliation(storage, context, envelope.key)).toBe(
+    "stored",
+  );
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "marked",
+    key: envelope.key,
+  });
+  expect(JSON.parse(storage.getItem(registrationOutboxKey(context))!)).toEqual(
+    envelope,
+  );
+  expect(clearRegistrationOutbox(storage, context)).toBe(true);
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "empty",
+  });
+});
+
+it("rejects malformed reconciliation markers without deleting them", () => {
+  const storage = memoryStorage();
+  const markerKey = registrationReconciliationKey(context);
+  storage.setItem(markerKey, JSON.stringify({ version: 2, key }));
+  expect(readRegistrationReconciliation(storage, context)).toEqual({
+    kind: "invalid",
+  });
+  expect(storage.getItem(markerKey)).not.toBeNull();
+});
+
+it("accepts only registration receipts coherent with the requested target", () => {
+  expect(
+    isValidRegistrationReceipt(
+      { book_id: 1, copy_id: 2, number: 3 },
+      "collection",
+    ),
+  ).toBe(true);
+  expect(
+    isValidRegistrationReceipt(
+      { book_id: 1, copy_id: null, number: null },
+      "wishlist",
+    ),
+  ).toBe(true);
+  expect(isValidRegistrationReceipt({}, "collection")).toBe(false);
+  expect(
+    isValidRegistrationReceipt(
+      { book_id: 1, copy_id: null, number: null },
+      "collection",
+    ),
+  ).toBe(false);
+  expect(
+    isValidRegistrationReceipt(
+      { book_id: 0, copy_id: 2, number: 3 },
+      "collection",
+    ),
+  ).toBe(false);
+  expect(
+    isValidRegistrationReceipt(
+      { book_id: 8, copy_id: 2, number: 3 },
+      "collection",
+      9,
+    ),
+  ).toBe(false);
 });
 
 it("accepts a complete registration with external field provenance", () => {
