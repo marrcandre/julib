@@ -341,6 +341,9 @@ const form = ref(blank()),
   newTag = ref(""),
   shareUrl = ref("");
 const fieldStates = ref(createFieldStates());
+const pendingSuggestionFields = computed(() =>
+  metadataFields.filter((field) => !!fieldStates.value[field].suggestion),
+);
 let applyingExternalFields = false;
 const metadataFormValue: Record<MetadataField, () => MetadataValue> = {
   title: () => form.value.title,
@@ -404,6 +407,19 @@ const metadataFormKeys: Record<MetadataField, keyof typeof form.value> = {
   subjects: "subjectsText",
   cover_url: "cover_url",
 };
+const metadataFieldLabels: Record<MetadataField, string> = {
+  title: "Título",
+  subtitle: "Subtítulo",
+  authors: "Autores",
+  publisher: "Editora",
+  year: "Ano",
+  language: "Idioma",
+  edition: "Edição",
+  page_count: "Número de páginas",
+  description: "Sinopse",
+  subjects: "Categorias / Assuntos",
+  cover_url: "URL da capa",
+};
 function setMetadataFieldValue(field: MetadataField, value: MetadataValue) {
   applyingExternalFields = true;
   form.value = {
@@ -412,22 +428,46 @@ function setMetadataFieldValue(field: MetadataField, value: MetadataValue) {
   } as typeof form.value;
   applyingExternalFields = false;
 }
-function acceptFieldSuggestion(field: MetadataField) {
+function announceMetadataReview(message: string) {
+  metadataReviewStatus.value = message;
+  void nextTick(() => metadataReviewStatusEl.value?.focus());
+}
+function acceptFieldSuggestion(field: MetadataField, announce = true): boolean {
+  if (!fieldStates.value[field].suggestion) return false;
   const accepted = acceptSuggestion(
     fieldStates.value[field],
     metadataFormValue[field](),
   );
   fieldStates.value[field] = accepted.state;
   setMetadataFieldValue(field, accepted.value);
+  if (announce)
+    announceMetadataReview(
+      `Sugestão para ${metadataFieldLabels[field]} aplicada.`,
+    );
+  return true;
 }
 function rejectFieldSuggestion(field: MetadataField) {
+  if (!fieldStates.value[field].suggestion) return;
   fieldStates.value[field] = rejectSuggestion(fieldStates.value[field]);
+  announceMetadataReview(
+    `Sugestão para ${metadataFieldLabels[field]} mantida.`,
+  );
 }
 function undoFieldSuggestion(field: MetadataField) {
+  if (!fieldStates.value[field].previous) return;
   const restored = restorePrevious(fieldStates.value[field]);
   fieldStates.value[field] = restored.state;
   if (restored.value !== undefined)
     setMetadataFieldValue(field, restored.value);
+  announceMetadataReview(
+    `Sugestão para ${metadataFieldLabels[field]} desfeita.`,
+  );
+}
+function acceptAllFieldSuggestions() {
+  const count = pendingSuggestionFields.value.filter((field) =>
+    acceptFieldSuggestion(field, false),
+  ).length;
+  if (count) announceMetadataReview(`${count} sugestões aplicadas.`);
 }
 function isValidCoverPreview(value: string): boolean {
   try {
@@ -978,7 +1018,7 @@ async function startCamera() {
             if (!isbn) return;
             scanLocked = true;
             external.value = "isbn:" + isbn;
-            void find();
+            void findExternal();
           }
         },
       );
@@ -1305,6 +1345,22 @@ onUnmounted(() => {
     >
       {{ metadataReviewStatus }}
     </p>
+    <div v-if="pendingSuggestionFields.length" class="metadata-review-summary">
+      <span role="status" aria-live="polite">
+        {{ pendingSuggestionFields.length }}
+        {{
+          pendingSuggestionFields.length === 1
+            ? "sugestão pendente."
+            : "sugestões pendentes."
+        }}
+      </span>
+      <Button
+        label="Aceitar todas as sugestões"
+        type="button"
+        text
+        @click="acceptAllFieldSuggestions"
+      />
+    </div>
     <template v-if="camera">
       <p class="muted">
         Aponte para o código de barras ISBN do livro. A busca começa

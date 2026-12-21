@@ -58,6 +58,7 @@ export function reviewCandidateFields(
   const values = { ...currentValues };
   const states = { ...currentStates };
   for (const field of metadataFields) {
+    states[field] = rejectSuggestion(states[field]);
     const suggestedValue = candidateValues[field];
     if (
       suggestedValue === undefined ||

@@ -92,6 +92,62 @@ it("fills empty fields and stages conflicting values without overwriting manual 
   });
 });
 
+it("clears an older pending suggestion when the next candidate omits or matches the field", () => {
+  const initialStates = createFieldStates();
+  const firstReview = reviewCandidateFields(
+    { title: "Meu título" },
+    initialStates,
+    { title: "Título externo" },
+    { title: google },
+    "isbn:9780261102217",
+  );
+  expect(firstReview.states.title.suggestion?.value).toBe("Título externo");
+
+  const matchingReview = reviewCandidateFields(
+    firstReview.values,
+    firstReview.states,
+    { title: "Meu título" },
+    { title: google },
+    "isbn:9780261102217",
+  );
+  expect(matchingReview.states.title.suggestion).toBeUndefined();
+  expect(matchingReview.states.title.origin).toBe("manual");
+
+  const secondConflict = reviewCandidateFields(
+    matchingReview.values,
+    matchingReview.states,
+    { title: "Outra sugestão" },
+    { title: google },
+    "isbn:9780261102217",
+  );
+  const emptyReview = reviewCandidateFields(
+    secondConflict.values,
+    secondConflict.states,
+    { title: "   " },
+    {},
+    "isbn:9780261102217",
+  );
+  expect(emptyReview.states.title.suggestion).toBeUndefined();
+  expect(emptyReview.values.title).toBe("Meu título");
+
+  const thirdConflict = reviewCandidateFields(
+    emptyReview.values,
+    emptyReview.states,
+    { title: "Outra sugestão" },
+    { title: google },
+    "isbn:9780261102217",
+  );
+  const omittedReview = reviewCandidateFields(
+    thirdConflict.values,
+    thirdConflict.states,
+    {},
+    {},
+    "isbn:9780261102217",
+  );
+  expect(omittedReview.states.title.suggestion).toBeUndefined();
+  expect(omittedReview.values.title).toBe("Meu título");
+});
+
 it("accepts, restores, or rejects a suggestion without merging values", () => {
   const pending = stageSuggestion(createFieldStates().title, {
     value: "Título externo",

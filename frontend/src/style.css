@@ -528,6 +528,15 @@ h1 {
   grid-template-columns: 1fr 1fr;
   gap: 16px;
 }
+.metadata-review-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
 .metadata-isbn-field {
   display: grid;
   gap: 7px;

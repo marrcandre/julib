@@ -133,6 +133,79 @@ test("camera permission denial keeps manual registration available", async ({
   await expect(page.getByLabel("Título *", { exact: true })).toBeEditable();
 });
 
+test("a new camera scan exits an earlier ISBN metadata review", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.CAMERA_FIXTURE,
+    "Requires synthetic camera launch configuration",
+  );
+  const searches: string[] = [];
+  const candidate = {
+    title: "Título do catálogo",
+    subtitle: "",
+    description: "",
+    subjects: [],
+    authors: ["Tolkien"],
+    isbn: "9780261102217",
+    source: "google",
+    source_id: "test",
+    page_count: 320,
+  };
+  await page.route("**/api/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    let json: unknown = [];
+    if (url.pathname.endsWith("/session"))
+      json = {
+        user_id: 1,
+        name: "Teste",
+        email: "test@example.com",
+        technical: false,
+        library: "Teste",
+        csrf: "test",
+        avatar_url: "",
+      };
+    else if (url.pathname.endsWith("/books")) json = { items: [], total: 0 };
+    else if (url.pathname.endsWith("/search")) {
+      searches.push(url.searchParams.get("q") || "");
+      json = [candidate];
+    }
+    return route.fulfill({ json });
+  });
+
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Escanear ISBN" }).click();
+  await expect.poll(() => searches.length).toBe(1);
+  await page
+    .getByRole("button", { name: /Título do catálogo.*Tolkien/ })
+    .click();
+
+  const dialog = page.getByRole("dialog", { name: "Cadastrar livro" });
+  const title = dialog.getByLabel("Título *", { exact: true });
+  await title.fill("Título manual");
+  await dialog.getByLabel("ISBN", { exact: true }).fill("9780306406157");
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+  await expect.poll(() => searches.length).toBe(2);
+  expect(searches[1]).toBe("isbn:9780306406157");
+
+  await dialog
+    .getByRole("button", { name: "Ler outro código", exact: true })
+    .click();
+  await expect.poll(() => searches.length).toBe(3);
+  expect(searches[2]).toBe("isbn:9780261102217");
+  await dialog
+    .getByRole("button", { name: /Título do catálogo.*Tolkien/ })
+    .click();
+
+  await expect(title).toHaveValue("Título do catálogo");
+  await expect(
+    dialog.getByRole("group", { name: "Sugestão para Título" }),
+  ).toHaveCount(0);
+});
+
 test("a repeated scan coalesces while the same ISBN request is pending", async ({
   page,
 }) => {

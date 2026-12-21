@@ -129,7 +129,11 @@ test("explicit ISBN search fills blanks, reviews conflicts, and saves only on co
   await expect.poll(() => calls.searches.length).toBe(1);
   expect(calls.searches).toEqual([`isbn:${isbn}`]);
   await dialog.getByRole("button", { name: /Título do catálogo/ }).click();
-  await expect(dialog.getByRole("status")).toBeFocused();
+  await expect(
+    dialog.getByText(
+      "Campos vazios preenchidos. Revise as sugestões antes de salvar.",
+    ),
+  ).toBeFocused();
 
   await expect(title).toHaveValue("Meu título");
   await expect(description).toHaveValue("Minha sinopse");
@@ -152,16 +156,25 @@ test("explicit ISBN search fills blanks, reviews conflicts, and saves only on co
   await expect(titleSuggestion).toContainText("Google Books");
   await titleSuggestion.getByRole("button", { name: "Usar sugestão" }).click();
   await expect(title).toHaveValue("Título do catálogo");
+  await expect(
+    dialog.getByText("Sugestão para Título aplicada."),
+  ).toBeFocused();
   await dialog
     .getByRole("group", { name: "Valor sugerido aplicado em Título" })
     .getByRole("button", { name: "Desfazer" })
     .click();
   await expect(title).toHaveValue("Meu título");
+  await expect(
+    dialog.getByText("Sugestão para Título desfeita."),
+  ).toBeFocused();
   await dialog
     .getByRole("group", { name: "Sugestão para Sinopse" })
     .getByRole("button", { name: "Manter atual" })
     .click();
   await expect(description).toHaveValue("Minha sinopse");
+  await expect(
+    dialog.getByText("Sugestão para Sinopse mantida."),
+  ).toBeFocused();
 
   expect(calls.registrations).toBe(0);
   expect(calls.uploads).toBe(0);
@@ -178,6 +191,31 @@ test("explicit ISBN search fills blanks, reviews conflicts, and saves only on co
   });
   expect(savedBook.provenance).not.toHaveProperty("title");
   expect(savedBook.provenance).not.toHaveProperty("description");
+});
+
+test("accepts all pending suggestions from the discreet review summary", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, {});
+  const dialog = await openRegistration(page, "Cadastro manual");
+  const title = dialog.getByLabel("Título *", { exact: true });
+  const description = dialog.getByLabel("Sinopse", { exact: true });
+  await title.fill("Título manual");
+  await description.fill("Sinopse manual");
+  await dialog.getByLabel("ISBN", { exact: true }).fill(isbn);
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await dialog.getByRole("button", { name: /Título do catálogo/ }).click();
+
+  await expect(dialog.getByText("2 sugestões pendentes.")).toBeVisible();
+  await dialog
+    .getByRole("button", { name: "Aceitar todas as sugestões" })
+    .click();
+
+  await expect(title).toHaveValue("Título do catálogo");
+  await expect(description).toHaveValue("Sinopse do catálogo");
+  await expect(dialog.getByText("2 sugestões pendentes.")).toHaveCount(0);
+  await expect(dialog.getByText("2 sugestões aplicadas.")).toBeFocused();
 });
 
 test("invalid ISBN does not search and an empty result preserves the manual form", async ({
