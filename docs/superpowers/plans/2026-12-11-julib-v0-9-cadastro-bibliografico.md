@@ -78,11 +78,11 @@
 
 **Interfaces:** ação “Buscar metadados” junto ao ISBN, apenas para ISBN válido; consulta explícita; preencher campos vazios; sugestões divergentes por campo com fonte e aceite/rejeição/undo; preview de capa validada sem upload.
 
-- [ ] Testar consulta bem-sucedida, parcial, vazia, falha/timeout/limite, edição de valores e consulta não automática em digitação/blur.
-- [ ] Testar que campos manuais não são sobrescritos e nenhuma consulta cria registros ou upload.
-- [ ] Implementar revisão inline mantendo cadastro manual utilizável se não houver resultado.
-- [ ] Verificar teclado, foco, leitores de tela, mensagens de status e layout móvel.
-- [ ] Executar Vitest, E2E direcionado e build.
+- [x] Testar consulta bem-sucedida, parcial, vazia, falha/timeout/limite, edição de valores e consulta não automática em digitação/blur.
+- [x] Testar que campos manuais não são sobrescritos e nenhuma consulta cria registros ou upload.
+- [x] Implementar revisão inline mantendo cadastro manual utilizável se não houver resultado.
+- [x] Verificar teclado, foco, leitores de tela, mensagens de status e layout móvel.
+- [x] Executar Vitest, E2E direcionado e build; revisão independente final aprovada em `5fee3ce..753e6a6`, sem achados pendentes.
 
 ### Task 5: T5 — Identidade ISBN e recuperação idempotente
 
