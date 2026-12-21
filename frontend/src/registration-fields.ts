@@ -26,6 +26,7 @@ type FieldSnapshot = {
   provenance?: FieldProvenance;
   identity?: string;
   manualBaseline?: MetadataValue;
+  editRevision?: number;
 };
 
 export type PendingFieldSuggestion = {
@@ -105,6 +106,9 @@ export function acceptSuggestion(
     ...(state.manualBaseline !== undefined
       ? { manualBaseline: state.manualBaseline }
       : {}),
+    ...(state.editRevision !== undefined
+      ? { editRevision: state.editRevision }
+      : {}),
   };
   const manualBaseline =
     state.origin === "manual" ? currentValue : state.manualBaseline;
@@ -133,7 +137,7 @@ export function restorePrevious(state: RegistrationFieldState): {
   value?: MetadataValue;
 } {
   if (!state.previous) return { state };
-  const { value, origin, provenance, identity, manualBaseline } =
+  const { value, origin, provenance, identity, manualBaseline, editRevision } =
     state.previous;
   return {
     value,
@@ -142,14 +146,15 @@ export function restorePrevious(state: RegistrationFieldState): {
       ...(provenance ? { provenance } : {}),
       ...(identity ? { identity } : {}),
       ...(manualBaseline !== undefined ? { manualBaseline } : {}),
+      ...(editRevision !== undefined ? { editRevision } : {}),
     },
   };
 }
 
 export function markFieldManual(
-  _state: RegistrationFieldState,
+  state: RegistrationFieldState,
 ): RegistrationFieldState {
-  return { origin: "manual" };
+  return { origin: "manual", editRevision: (state.editRevision ?? 0) + 1 };
 }
 
 export function invalidateFieldIdentity(

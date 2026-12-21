@@ -88,7 +88,7 @@ it("manual edits remove external provenance while retaining the current value", 
   };
 
   const state = markFieldManual(external);
-  expect(state).toEqual({ origin: "manual" });
+  expect(state.origin).toBe("manual");
   expect(
     provenanceForPayload({ ...createFieldStates(), title: state }),
   ).toEqual({});

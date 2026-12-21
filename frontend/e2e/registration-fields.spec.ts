@@ -133,3 +133,89 @@ test("registration keeps field provenance, manual edits, authors, subjects, and 
     subjects: provenance.subjects,
   });
 });
+
+test("delayed enrichment does not restore a field edited and cleared while pending", async ({
+  page,
+}) => {
+  const candidate = {
+    title: "",
+    subtitle: "",
+    description: "",
+    subjects: [],
+    authors: [],
+    isbn: "",
+    publisher: "",
+    edition: "",
+    year: "",
+    language: "",
+    page_count: null,
+    cover_url: "",
+    source: "google",
+    source_id: "volume-1",
+    provenance: {},
+  };
+  const enriched = {
+    ...candidate,
+    title: "Título atrasado",
+    provenance: {
+      title: {
+        source: "google",
+        source_id: "volume-1",
+        url: "",
+        alternatives: [],
+      },
+    },
+  };
+  let releaseEnrichment!: () => void;
+  const enrichmentGate = new Promise<void>((resolve) => {
+    releaseEnrichment = resolve;
+  });
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/tags")) return route.fulfill({ json: [] });
+    if (url.pathname.endsWith("/search"))
+      return route.fulfill({ json: [candidate] });
+    if (url.pathname.endsWith("/search/enrich")) {
+      await enrichmentGate;
+      return route.fulfill({ json: enriched });
+    }
+    return route.fulfill({ json: [] });
+  });
+
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Buscar livro" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Buscar em APIs" })
+    .fill("busca textual");
+  await dialog
+    .getByRole("button", { name: "Buscar dados", exact: true })
+    .click();
+  await dialog.locator(".panel .loan-row").click();
+
+  const title = dialog.getByLabel("Título *", { exact: true });
+  await title.fill("Título temporário");
+  await title.fill("");
+  releaseEnrichment();
+  await expect(
+    dialog.getByRole("button", { name: "Salvar", exact: true }),
+  ).toBeEnabled();
+  await expect(title).toHaveValue("");
+});
