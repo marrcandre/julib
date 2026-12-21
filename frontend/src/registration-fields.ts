@@ -45,6 +45,52 @@ export type RegistrationFieldStates = Record<
   RegistrationFieldState
 >;
 
+export function reviewCandidateFields(
+  currentValues: Partial<Record<MetadataField, MetadataValue>>,
+  currentStates: RegistrationFieldStates,
+  candidateValues: Partial<Record<MetadataField, MetadataValue>>,
+  provenance: Partial<Record<MetadataField, FieldProvenance>>,
+  identity: string,
+): {
+  values: Partial<Record<MetadataField, MetadataValue>>;
+  states: RegistrationFieldStates;
+} {
+  const values = { ...currentValues };
+  const states = { ...currentStates };
+  for (const field of metadataFields) {
+    const suggestedValue = candidateValues[field];
+    if (
+      suggestedValue === undefined ||
+      suggestedValue === null ||
+      (typeof suggestedValue === "string" && !suggestedValue.trim())
+    )
+      continue;
+
+    const currentValue = currentValues[field];
+    if (currentValue === suggestedValue) continue;
+    const suggestion: PendingFieldSuggestion = {
+      value: suggestedValue,
+      ...(provenance[field] ? { provenance: provenance[field] } : {}),
+      identity,
+    };
+    const currentIsEmpty =
+      currentValue === undefined ||
+      currentValue === null ||
+      (typeof currentValue === "string" && !currentValue.trim());
+    if (currentIsEmpty) {
+      const accepted = acceptSuggestion(
+        stageSuggestion(states[field], suggestion),
+        currentValue ?? "",
+      );
+      values[field] = accepted.value;
+      states[field] = accepted.state;
+    } else {
+      states[field] = stageSuggestion(states[field], suggestion);
+    }
+  }
+  return { values, states };
+}
+
 const PYTHON_WHITESPACE = /[\p{White_Space}\u001c-\u001f]+/gu;
 
 export function createFieldStates(): RegistrationFieldStates {

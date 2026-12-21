@@ -528,6 +528,25 @@ h1 {
   grid-template-columns: 1fr 1fr;
   gap: 16px;
 }
+.metadata-isbn-field {
+  display: grid;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.metadata-isbn-controls {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+.metadata-isbn-controls .p-inputtext {
+  flex: 1;
+  min-width: 0;
+}
+.metadata-isbn-controls .p-button {
+  min-height: 42px;
+  white-space: normal;
+}
 .error {
   color: #bc3535;
   background: #e75b5b15;

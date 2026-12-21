@@ -1,0 +1,279 @@
+import { expect, test } from "@playwright/test";
+import type { Route } from "@playwright/test";
+
+const isbn = "9780261102217";
+const coverUrl = "https://covers.example.test/book.jpg";
+const candidate = {
+  title: "Título do catálogo",
+  subtitle: "Subtítulo do catálogo",
+  description: "Sinopse do catálogo",
+  subjects: ["Fantasia", "Aventura"],
+  authors: ["J. R. R. Tolkien"],
+  isbn,
+  publisher: "Editora do catálogo",
+  edition: "2ª edição",
+  year: "2020",
+  language: "pt-BR",
+  page_count: 320,
+  cover_url: coverUrl,
+  source: "google",
+  source_id: "volume-1",
+  provenance: Object.fromEntries(
+    [
+      "title",
+      "subtitle",
+      "description",
+      "subjects",
+      "authors",
+      "publisher",
+      "edition",
+      "year",
+      "language",
+      "page_count",
+      "cover_url",
+    ].map((field) => [
+      field,
+      {
+        source: "google",
+        source_id: "volume-1",
+        url: field === "cover_url" ? coverUrl : "",
+        alternatives: [],
+      },
+    ]),
+  ),
+};
+
+type SearchResponse = {
+  status?: number;
+  body?: unknown;
+};
+
+async function mockRegistrationApi(page, searchResponse: SearchResponse) {
+  const calls = {
+    searches: [] as string[],
+    registrations: 0,
+    registrationPayload: undefined as Record<string, unknown> | undefined,
+    uploads: 0,
+  };
+  await page.route("**/api/v1/**", async (route: Route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/tags"))
+      return route.fulfill({ json: [{ id: 7, name: "Tag pessoal" }] });
+    if (url.pathname.endsWith("/search/enrich"))
+      return route.fulfill({ json: candidate });
+    if (url.pathname.endsWith("/search")) {
+      calls.searches.push(url.searchParams.get("q") || "");
+      return route.fulfill({
+        status: searchResponse.status || 200,
+        json: searchResponse.body ?? [candidate],
+      });
+    }
+    if (url.pathname.endsWith("/registrations")) {
+      calls.registrations += 1;
+      calls.registrationPayload = route.request().postDataJSON();
+      return route.fulfill({
+        json: { book_id: 1, copy_id: 1, number: 1 },
+      });
+    }
+    if (/cover|upload/i.test(url.pathname)) calls.uploads += 1;
+    return route.fulfill({ json: [] });
+  });
+  return calls;
+}
+
+async function openRegistration(page, method = "Buscar livro") {
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: method }).click();
+  return page.getByRole("dialog", { name: "Cadastrar livro" });
+}
+
+test("explicit ISBN search fills blanks, reviews conflicts, and saves only on confirmation", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, {});
+  const dialog = await openRegistration(page, "Cadastro manual");
+  const lookup = dialog.getByRole("button", {
+    name: "Buscar metadados",
+    exact: true,
+  });
+  const isbnInput = dialog.getByLabel("ISBN", { exact: true });
+  const title = dialog.getByLabel("Título *", { exact: true });
+  const description = dialog.getByLabel("Sinopse", { exact: true });
+
+  await expect(lookup).toBeDisabled();
+  await title.fill("Meu título");
+  await description.fill("Minha sinopse");
+  await isbnInput.fill("0-261-10221-4");
+  await expect(lookup).toBeEnabled();
+  await isbnInput.blur();
+  await expect.poll(() => calls.searches).toEqual([]);
+
+  await lookup.click();
+  await expect.poll(() => calls.searches.length).toBe(1);
+  expect(calls.searches).toEqual([`isbn:${isbn}`]);
+  await dialog.getByRole("button", { name: /Título do catálogo/ }).click();
+  await expect(dialog.getByRole("status")).toBeFocused();
+
+  await expect(title).toHaveValue("Meu título");
+  await expect(description).toHaveValue("Minha sinopse");
+  await expect(
+    dialog.getByLabel("Autores * (separe por ponto e vírgula)"),
+  ).toHaveValue("J. R. R. Tolkien");
+  await expect(dialog.getByLabel("Editora", { exact: true })).toHaveValue(
+    "Editora do catálogo",
+  );
+  await expect(
+    dialog.getByRole("group", { name: "Valor sugerido aplicado em Editora" }),
+  ).toContainText("Google Books");
+  await expect(
+    dialog.getByRole("img", { name: "Prévia da capa sugerida" }),
+  ).toHaveAttribute("src", coverUrl);
+
+  const titleSuggestion = dialog.getByRole("group", {
+    name: "Sugestão para Título",
+  });
+  await expect(titleSuggestion).toContainText("Google Books");
+  await titleSuggestion.getByRole("button", { name: "Usar sugestão" }).click();
+  await expect(title).toHaveValue("Título do catálogo");
+  await dialog
+    .getByRole("group", { name: "Valor sugerido aplicado em Título" })
+    .getByRole("button", { name: "Desfazer" })
+    .click();
+  await expect(title).toHaveValue("Meu título");
+  await dialog
+    .getByRole("group", { name: "Sugestão para Sinopse" })
+    .getByRole("button", { name: "Manter atual" })
+    .click();
+  await expect(description).toHaveValue("Minha sinopse");
+
+  expect(calls.registrations).toBe(0);
+  expect(calls.uploads).toBe(0);
+  await dialog.getByRole("button", { name: "Salvar", exact: true }).click();
+  await expect.poll(() => calls.registrations).toBe(1);
+  const savedBook = calls.registrationPayload?.book as Record<string, unknown>;
+  expect(savedBook.title).toBe("Meu título");
+  expect(savedBook.description).toBe("Minha sinopse");
+  expect(savedBook.publisher).toBe("Editora do catálogo");
+  expect(savedBook.authors).toEqual(["J. R. R. Tolkien"]);
+  expect(savedBook.provenance).toMatchObject({
+    authors: candidate.provenance.authors,
+    publisher: candidate.provenance.publisher,
+  });
+  expect(savedBook.provenance).not.toHaveProperty("title");
+  expect(savedBook.provenance).not.toHaveProperty("description");
+});
+
+test("invalid ISBN does not search and an empty result preserves the manual form", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, { body: [] });
+  const dialog = await openRegistration(page);
+  const lookup = dialog.getByRole("button", {
+    name: "Buscar metadados",
+    exact: true,
+  });
+  const isbnInput = dialog.getByLabel("ISBN", { exact: true });
+  const title = dialog.getByLabel("Título *", { exact: true });
+
+  await title.fill("Cadastro manual preservado");
+  await isbnInput.fill("9780261102218");
+  await expect(lookup).toBeDisabled();
+  await isbnInput.fill(isbn);
+  await expect(lookup).toBeEnabled();
+  await isbnInput.blur();
+  await expect.poll(() => calls.searches).toEqual([]);
+  await lookup.click();
+
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await expect(dialog.getByRole("status")).toContainText("Nenhum resultado");
+  await expect(title).toHaveValue("Cadastro manual preservado");
+  expect(calls.registrations).toBe(0);
+  expect(calls.uploads).toBe(0);
+});
+
+test("search errors leave manual metadata intact and report a status", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, {
+    status: 429,
+    body: { detail: "Limite do provedor. Tente novamente." },
+  });
+  const dialog = await openRegistration(page);
+  const title = dialog.getByLabel("Título *", { exact: true });
+  await title.fill("Título manual");
+  await dialog.getByLabel("ISBN", { exact: true }).fill(isbn);
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await expect(dialog.getByRole("alert")).toContainText("Limite do provedor");
+  await expect(title).toHaveValue("Título manual");
+  expect(calls.registrations).toBe(0);
+  expect(calls.uploads).toBe(0);
+});
+
+test("timeout errors preserve the manual form and do not create a pending registration", async ({
+  page,
+}) => {
+  const calls = await mockRegistrationApi(page, {
+    status: 504,
+    body: { detail: "A consulta ao provedor excedeu o tempo limite." },
+  });
+  const dialog = await openRegistration(page);
+  const title = dialog.getByLabel("Título *", { exact: true });
+  await title.fill("Título manual");
+  await dialog.getByLabel("ISBN", { exact: true }).fill(isbn);
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await expect(dialog.getByRole("alert")).toContainText("tempo limite");
+  await expect(title).toHaveValue("Título manual");
+  expect(calls.registrations).toBe(0);
+  expect(calls.uploads).toBe(0);
+});
+
+test("the ISBN lookup is keyboard accessible and fits a narrow screen", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const calls = await mockRegistrationApi(page, {});
+  const dialog = await openRegistration(page);
+  const isbnInput = dialog.getByLabel("ISBN", { exact: true });
+  const lookup = dialog.getByRole("button", {
+    name: "Buscar metadados",
+    exact: true,
+  });
+
+  await isbnInput.fill(isbn);
+  await isbnInput.focus();
+  await page.keyboard.press("Tab");
+  await expect(lookup).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => calls.searches.length).toBe(1);
+  await expect(dialog.getByRole("status")).toContainText("resultado(s)");
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    )
+    .toBe(true);
+  expect(calls.registrations).toBe(0);
+  expect(calls.uploads).toBe(0);
+});

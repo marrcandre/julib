@@ -5,6 +5,7 @@ import {
   type Situation,
 } from "../catalog-options";
 import CatalogPagination from "../components/CatalogPagination.vue";
+import MetadataFieldReview from "../components/MetadataFieldReview.vue";
 import {
   pageForOffset,
   sizeForLayout,
@@ -36,13 +37,18 @@ import {
   trimIsbnWhitespace,
 } from "../isbn";
 import {
+  acceptSuggestion,
   createFieldStates,
   fieldStatesFromExternalValues,
   markFieldManual,
   metadataFields,
   normalizeAuthors,
   provenanceForPayload,
+  rejectSuggestion,
+  restorePrevious,
+  reviewCandidateFields,
   type MetadataField,
+  type FieldProvenance,
   type MetadataValue,
 } from "../registration-fields";
 import { useRoute, useRouter, onBeforeRouteLeave } from "vue-router";
@@ -198,6 +204,10 @@ const external = ref(""),
   candidates = ref<SearchCandidate[]>([]),
   candidatesNeedEnrichment = ref(true),
   searching = ref(false),
+  metadataReviewMode = ref(false),
+  metadataReviewIdentity = ref(""),
+  metadataReviewStatus = ref(""),
+  metadataReviewStatusEl = ref<HTMLElement>(),
   camera = ref(false),
   video = ref<HTMLVideoElement | null>(null);
 let controls: IScannerControls | undefined,
@@ -349,6 +359,15 @@ watch(
   () => form.value.isbn,
   (value, previous) => {
     if (
+      metadataReviewMode.value &&
+      searchIdentity(value) !== metadataReviewIdentity.value
+    ) {
+      metadataReviewMode.value = false;
+      metadataReviewIdentity.value = "";
+      metadataReviewStatus.value = "";
+      candidates.value = [];
+    }
+    if (
       activeSearchController &&
       searchIdentity(value) !== searchIdentity(previous)
     )
@@ -371,6 +390,113 @@ function currentMetadataValues(): Record<MetadataField, MetadataValue> {
   return Object.fromEntries(
     metadataFields.map((field) => [field, metadataFormValue[field]()]),
   ) as Record<MetadataField, MetadataValue>;
+}
+const metadataFormKeys: Record<MetadataField, keyof typeof form.value> = {
+  title: "title",
+  subtitle: "subtitle",
+  authors: "authors",
+  publisher: "publisher",
+  year: "year",
+  language: "language",
+  edition: "edition",
+  page_count: "page_count",
+  description: "description",
+  subjects: "subjectsText",
+  cover_url: "cover_url",
+};
+function setMetadataFieldValue(field: MetadataField, value: MetadataValue) {
+  applyingExternalFields = true;
+  form.value = {
+    ...form.value,
+    [metadataFormKeys[field]]: value,
+  } as typeof form.value;
+  applyingExternalFields = false;
+}
+function acceptFieldSuggestion(field: MetadataField) {
+  const accepted = acceptSuggestion(
+    fieldStates.value[field],
+    metadataFormValue[field](),
+  );
+  fieldStates.value[field] = accepted.state;
+  setMetadataFieldValue(field, accepted.value);
+}
+function rejectFieldSuggestion(field: MetadataField) {
+  fieldStates.value[field] = rejectSuggestion(fieldStates.value[field]);
+}
+function undoFieldSuggestion(field: MetadataField) {
+  const restored = restorePrevious(fieldStates.value[field]);
+  fieldStates.value[field] = restored.state;
+  if (restored.value !== undefined)
+    setMetadataFieldValue(field, restored.value);
+}
+function isValidCoverPreview(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      !!url.hostname &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+const coverPreviewUrl = computed(() => {
+  const suggested = fieldStates.value.cover_url.suggestion?.value;
+  if (typeof suggested === "string" && isValidCoverPreview(suggested))
+    return suggested;
+  return isValidCoverPreview(form.value.cover_url) ? form.value.cover_url : "";
+});
+const coverPreviewIsSuggested = computed(() => {
+  const state = fieldStates.value.cover_url;
+  return (
+    coverPreviewUrl.value === state.suggestion?.value ||
+    (state.origin === "external" &&
+      !!state.previous &&
+      coverPreviewUrl.value === form.value.cover_url)
+  );
+});
+function applyCandidateForReview(candidate: SearchCandidate) {
+  const candidateCover = isValidCoverPreview(candidate.cover_url)
+    ? candidate.cover_url
+    : "";
+  const candidateValues: Partial<Record<MetadataField, MetadataValue>> = {
+    title: candidate.title,
+    subtitle: candidate.subtitle,
+    authors: normalizeAuthors(candidate.authors || []).join("; "),
+    publisher: candidate.publisher,
+    year: candidate.year,
+    language: candidate.language,
+    edition: candidate.edition,
+    page_count: candidate.page_count,
+    description: candidate.description,
+    subjects: (candidate.subjects || []).join("\n"),
+    cover_url: candidateCover,
+  };
+  const identity =
+    metadataReviewIdentity.value || searchIdentity(candidate.isbn);
+  const reviewed = reviewCandidateFields(
+    currentMetadataValues(),
+    fieldStates.value,
+    candidateValues,
+    candidate.provenance as Partial<Record<MetadataField, FieldProvenance>>,
+    identity,
+  );
+  const nextForm = { ...form.value } as Record<string, unknown>;
+  for (const field of metadataFields) {
+    const value = reviewed.values[field];
+    if (value !== undefined) nextForm[metadataFormKeys[field]] = value;
+  }
+  applyingExternalFields = true;
+  form.value = nextForm as typeof form.value;
+  applyingExternalFields = false;
+  fieldStates.value = reviewed.states;
+  candidates.value = [];
+  metadataReviewMode.value = false;
+  metadataReviewStatus.value =
+    "Campos vazios preenchidos. Revise as sugestões antes de salvar.";
+  void nextTick(() => metadataReviewStatusEl.value?.focus());
 }
 function bibliographicPayload() {
   const { subjectsText, ...bookData } = form.value;
@@ -556,15 +682,42 @@ function newBook() {
   fieldStates.value = createFieldStates();
   form.value = blank();
   candidates.value = [];
+  metadataReviewMode.value = false;
+  metadataReviewIdentity.value = "";
+  metadataReviewStatus.value = "";
   formOpen.value = true;
 }
-async function find() {
-  const query = trimIsbnWhitespace(external.value);
+async function searchMetadata() {
+  const isbn = normalizeIsbn(form.value.isbn);
+  if (!isbn) return;
+  const identity = `isbn:${isbn}`;
+  metadataReviewMode.value = true;
+  metadataReviewIdentity.value = identity;
+  metadataReviewStatus.value = "Buscando metadados para este ISBN…";
+  candidates.value = [];
+  error.value = "";
+  await find(identity);
+  if (metadataReviewIdentity.value !== identity || !metadataReviewMode.value)
+    return;
+  metadataReviewStatus.value = error.value
+    ? "A busca falhou. Seus dados manuais foram mantidos."
+    : candidates.value.length
+      ? `${candidates.value.length} resultado(s). Selecione um para revisar os campos.`
+      : "Nenhum resultado. Seus dados manuais foram mantidos.";
+}
+async function findExternal() {
+  metadataReviewMode.value = false;
+  metadataReviewIdentity.value = "";
+  metadataReviewStatus.value = "";
+  await find();
+}
+async function find(queryValue = external.value) {
+  const query = trimIsbnWhitespace(queryValue);
   const rawIsbn = query.toLowerCase().startsWith("isbn:")
     ? trimIsbnWhitespace(query.slice(5))
     : query;
   const needsEnrichment = normalizeIsbn(rawIsbn) === null;
-  const identity = searchIdentity(external.value);
+  const identity = searchIdentity(queryValue);
   if (activeSearchController && activeSearchKey === identity) return;
   cancelSearch();
   const generation = searchGeneration;
@@ -575,7 +728,7 @@ async function find() {
   error.value = "";
   try {
     const results = await api<SearchCandidate[]>(
-      "/search?q=" + encodeURIComponent(external.value),
+      "/search?q=" + encodeURIComponent(queryValue),
       { signal: controller.signal },
     );
     if (generation !== searchGeneration || !formOpen.value) return;
@@ -595,6 +748,11 @@ async function find() {
   }
 }
 async function useCandidate(candidate: SearchCandidate) {
+  if (metadataReviewMode.value) {
+    cancelSearch();
+    applyCandidateForReview(candidate);
+    return;
+  }
   const needsEnrichment = candidatesNeedEnrichment.value;
   cancelSearch();
   const candidateData = { ...candidate };
@@ -1134,9 +1292,19 @@ onUnmounted(() => {
     v-model:visible="formOpen"
     modal
     header="Cadastrar livro"
-    :style="{ width: '650px' }"
+    :style="{ width: '650px', maxWidth: 'calc(100vw - 24px)' }"
     @hide="stopCamera"
     ><p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p
+      v-if="metadataReviewStatus"
+      ref="metadataReviewStatusEl"
+      role="status"
+      aria-live="polite"
+      tabindex="-1"
+      class="muted"
+    >
+      {{ metadataReviewStatus }}
+    </p>
     <template v-if="camera">
       <p class="muted">
         Aponte para o código de barras ISBN do livro. A busca começa
@@ -1146,71 +1314,77 @@ onUnmounted(() => {
       <Button label="Ler outro código" text @click="scanLocked = false" />
     </template>
     <template v-if="entryMethod !== 'manual'">
-      <form class="toolbar" @submit.prevent="find">
+      <form class="toolbar" @submit.prevent="findExternal">
         <InputText
           v-model="external"
           placeholder="Buscar por título, autor ou ISBN"
           aria-label="Buscar em APIs"
-        /><Button label="Buscar dados" type="submit" :loading="searching" />
-      </form>
-      <p v-if="candidates.some((c) => c.source === 'google')" class="muted">
-        <img
-          src="https://books.google.com/googlebooks/images/poweredby.png"
-          alt="Powered by Google"
-          style="
-            background: white;
-            padding: 3px;
-            border-radius: 3px;
-            width: 88px;
-          "
+        /><Button
+          label="Buscar dados"
+          type="submit"
+          :loading="searching && !metadataReviewMode"
+          :disabled="searching"
         />
-        Google Books search results
-      </p>
-      <div v-if="candidates.length" class="panel">
-        <div v-for="(candidate, i) in candidates" :key="i">
-          <button
-            class="loan-row"
-            style="
-              width: 100%;
-              background: none;
-              color: inherit;
-              text-align: left;
-              border: 0;
-            "
-            @click="useCandidate(candidate)"
-          >
-            <span
-              ><b>{{ candidate.title }}</b
-              ><br />{{ candidate.authors?.join(", ") }} ·
-              {{ candidate.isbn || "Sem ISBN — confira os dados manualmente" }}
-              <small class="muted" style="display: block">
-                {{
-                  [
-                    candidate.publisher,
-                    candidate.year,
-                    candidate.language,
-                    candidate.edition,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                }}
-              </small></span
-            ><i class="pi pi-plus" />
-          </button>
-          <a
-            v-if="candidate.source === 'google'"
-            :href="
-              'https://books.google.com/books?id=' +
-              encodeURIComponent(candidate.source_id || '')
-            "
-            target="_blank"
-            rel="noopener noreferrer"
-            class="muted"
-            >Ver no Google Books ↗</a
-          >
-        </div>
-      </div>
+      </form>
     </template>
+    <p v-if="candidates.some((c) => c.source === 'google')" class="muted">
+      <img
+        src="https://books.google.com/googlebooks/images/poweredby.png"
+        alt="Powered by Google"
+        style="background: white; padding: 3px; border-radius: 3px; width: 88px"
+      />
+      Google Books search results
+    </p>
+    <div
+      v-if="candidates.length"
+      class="panel"
+      role="list"
+      aria-label="Resultados da busca"
+    >
+      <div v-for="(candidate, i) in candidates" :key="i" role="listitem">
+        <button
+          type="button"
+          class="loan-row"
+          style="
+            width: 100%;
+            background: none;
+            color: inherit;
+            text-align: left;
+            border: 0;
+          "
+          @click="useCandidate(candidate)"
+        >
+          <span
+            ><b>{{ candidate.title }}</b
+            ><br />{{ candidate.authors?.join(", ") }} ·
+            {{ candidate.isbn || "Sem ISBN — confira os dados manualmente" }}
+            <small class="muted" style="display: block">
+              {{
+                [
+                  candidate.publisher,
+                  candidate.year,
+                  candidate.language,
+                  candidate.edition,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              }}
+            </small></span
+          ><i class="pi pi-plus" />
+        </button>
+        <a
+          v-if="candidate.source === 'google'"
+          :href="
+            'https://books.google.com/books?id=' +
+            encodeURIComponent(candidate.source_id || '')
+          "
+          target="_blank"
+          rel="noopener noreferrer"
+          class="muted"
+          >Ver no Google Books ↗</a
+        >
+      </div>
+    </div>
     <p v-if="pendingRegistration" class="notice">
       Uma tentativa está aguardando confirmação. Salvar novamente repete a mesma
       operação com segurança.
@@ -1226,30 +1400,63 @@ onUnmounted(() => {
           <option value="wishlist">Desejados — quero adquirir</option>
         </select></label
       >
-      <figure v-if="form.cover_url" class="edit-cover">
+      <figure v-if="coverPreviewUrl" class="edit-cover">
         <img
-          :src="form.cover_url"
-          alt="Capa atual"
+          :src="coverPreviewUrl"
+          :alt="
+            coverPreviewIsSuggested ? 'Prévia da capa sugerida' : 'Capa atual'
+          "
           referrerpolicy="no-referrer"
         />
-        <figcaption class="muted">Capa atual</figcaption>
+        <figcaption class="muted">
+          {{
+            coverPreviewIsSuggested ? "Prévia da capa sugerida" : "Capa atual"
+          }}
+        </figcaption>
       </figure>
       <p v-if="enriching" role="status" class="muted">
         Complementando dados e procurando capa…
       </p>
       <BookCredits :item="form" />
-      <label>Título *<InputText v-model="form.title" required /></label
-      ><label
+      <label>Título *<InputText v-model="form.title" required /></label>
+      <MetadataFieldReview
+        field-label="Título"
+        :suggestion="fieldStates.title.suggestion"
+        :can-undo="!!fieldStates.title.previous"
+        :applied-source="fieldStates.title.provenance?.source"
+        @accept="acceptFieldSuggestion('title')"
+        @reject="rejectFieldSuggestion('title')"
+        @undo="undoFieldSuggestion('title')"
+      />
+      <label
         >Autores * (separe por ponto e vírgula)<InputText
           v-model="form.authors"
           required
       /></label>
+      <MetadataFieldReview
+        field-label="Autores"
+        :suggestion="fieldStates.authors.suggestion"
+        :can-undo="!!fieldStates.authors.previous"
+        :applied-source="fieldStates.authors.provenance?.source"
+        @accept="acceptFieldSuggestion('authors')"
+        @reject="rejectFieldSuggestion('authors')"
+        @undo="undoFieldSuggestion('authors')"
+      />
       <label
         >Subtítulo<InputText
           v-model="form.subtitle"
           maxlength="500"
           autocomplete="off"
       /></label>
+      <MetadataFieldReview
+        field-label="Subtítulo"
+        :suggestion="fieldStates.subtitle.suggestion"
+        :can-undo="!!fieldStates.subtitle.previous"
+        :applied-source="fieldStates.subtitle.provenance?.source"
+        @accept="acceptFieldSuggestion('subtitle')"
+        @reject="rejectFieldSuggestion('subtitle')"
+        @undo="undoFieldSuggestion('subtitle')"
+      />
       <label
         >Sinopse<textarea
           v-model="form.description"
@@ -1257,6 +1464,15 @@ onUnmounted(() => {
           rows="7"
         />
       </label>
+      <MetadataFieldReview
+        field-label="Sinopse"
+        :suggestion="fieldStates.description.suggestion"
+        :can-undo="!!fieldStates.description.previous"
+        :applied-source="fieldStates.description.provenance?.source"
+        @accept="acceptFieldSuggestion('description')"
+        @reject="rejectFieldSuggestion('description')"
+        @undo="undoFieldSuggestion('description')"
+      />
       <label
         >Categorias / Assuntos<textarea
           v-model="form.subjectsText"
@@ -1266,10 +1482,47 @@ onUnmounted(() => {
           >Um assunto por linha, até 50 assuntos com 200 caracteres cada.</small
         ></label
       >
+      <MetadataFieldReview
+        field-label="Categorias / Assuntos"
+        :suggestion="fieldStates.subjects.suggestion"
+        :can-undo="!!fieldStates.subjects.previous"
+        :applied-source="fieldStates.subjects.provenance?.source"
+        @accept="acceptFieldSuggestion('subjects')"
+        @reject="rejectFieldSuggestion('subjects')"
+        @undo="undoFieldSuggestion('subjects')"
+      />
       <div class="row">
-        <label>ISBN<InputText v-model="form.isbn" /></label
-        ><label>Editora<InputText v-model="form.publisher" /></label>
+        <div class="metadata-isbn-field">
+          <label for="registration-isbn">ISBN</label>
+          <span class="metadata-isbn-controls">
+            <InputText
+              id="registration-isbn"
+              v-model="form.isbn"
+              aria-describedby="isbn-lookup-hint"
+            />
+            <Button
+              label="Buscar metadados"
+              type="button"
+              :loading="searching && metadataReviewMode"
+              :disabled="!normalizeIsbn(form.isbn) || searching"
+              @click="searchMetadata"
+            />
+          </span>
+          <small id="isbn-lookup-hint" class="muted">
+            Informe um ISBN válido para buscar metadados manualmente.
+          </small>
+        </div>
+        <label>Editora<InputText v-model="form.publisher" /></label>
       </div>
+      <MetadataFieldReview
+        field-label="Editora"
+        :suggestion="fieldStates.publisher.suggestion"
+        :can-undo="!!fieldStates.publisher.previous"
+        :applied-source="fieldStates.publisher.provenance?.source"
+        @accept="acceptFieldSuggestion('publisher')"
+        @reject="rejectFieldSuggestion('publisher')"
+        @undo="undoFieldSuggestion('publisher')"
+      />
       <div class="row">
         <label>Edição<InputText v-model="form.edition" /></label
         ><label>Ano<InputText v-model="form.year" /></label>
@@ -1283,12 +1536,57 @@ onUnmounted(() => {
             :max-fraction-digits="0"
         /></label>
       </div>
+      <MetadataFieldReview
+        field-label="Edição"
+        :suggestion="fieldStates.edition.suggestion"
+        :can-undo="!!fieldStates.edition.previous"
+        :applied-source="fieldStates.edition.provenance?.source"
+        @accept="acceptFieldSuggestion('edition')"
+        @reject="rejectFieldSuggestion('edition')"
+        @undo="undoFieldSuggestion('edition')"
+      />
+      <MetadataFieldReview
+        field-label="Ano"
+        :suggestion="fieldStates.year.suggestion"
+        :can-undo="!!fieldStates.year.previous"
+        :applied-source="fieldStates.year.provenance?.source"
+        @accept="acceptFieldSuggestion('year')"
+        @reject="rejectFieldSuggestion('year')"
+        @undo="undoFieldSuggestion('year')"
+      />
+      <MetadataFieldReview
+        field-label="Número de páginas"
+        :suggestion="fieldStates.page_count.suggestion"
+        :can-undo="!!fieldStates.page_count.previous"
+        :applied-source="fieldStates.page_count.provenance?.source"
+        @accept="acceptFieldSuggestion('page_count')"
+        @reject="rejectFieldSuggestion('page_count')"
+        @undo="undoFieldSuggestion('page_count')"
+      />
       <div class="row">
         <label>Idioma<InputText v-model="form.language" /></label
         ><label
           >URL da capa (HTTPS)<InputText v-model="form.cover_url"
         /></label>
       </div>
+      <MetadataFieldReview
+        field-label="Idioma"
+        :suggestion="fieldStates.language.suggestion"
+        :can-undo="!!fieldStates.language.previous"
+        :applied-source="fieldStates.language.provenance?.source"
+        @accept="acceptFieldSuggestion('language')"
+        @reject="rejectFieldSuggestion('language')"
+        @undo="undoFieldSuggestion('language')"
+      />
+      <MetadataFieldReview
+        field-label="URL da capa"
+        :suggestion="fieldStates.cover_url.suggestion"
+        :can-undo="!!fieldStates.cover_url.previous"
+        :applied-source="fieldStates.cover_url.provenance?.source"
+        @accept="acceptFieldSuggestion('cover_url')"
+        @reject="rejectFieldSuggestion('cover_url')"
+        @undo="undoFieldSuggestion('cover_url')"
+      />
       <label
         >Tags<MultiSelect
           v-model="form.tag_ids"

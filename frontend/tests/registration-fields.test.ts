@@ -6,6 +6,7 @@ import {
   invalidateFieldIdentity,
   markFieldManual,
   normalizeAuthors,
+  reviewCandidateFields,
   provenanceForPayload,
   rejectSuggestion,
   restorePrevious,
@@ -57,6 +58,38 @@ it("stages a conflicting external suggestion without changing the current value"
   expect(
     provenanceForPayload({ ...createFieldStates(), title: state }),
   ).toEqual({});
+});
+
+it("fills empty fields and stages conflicting values without overwriting manual text", () => {
+  const states = createFieldStates();
+  const result = reviewCandidateFields(
+    { title: "Meu título", publisher: "", authors: "" },
+    states,
+    {
+      title: "Título externo",
+      publisher: "Editora externa",
+      authors: "Ada Lovelace",
+    },
+    { title: google, publisher: google, authors: google },
+    "isbn:9780261102217",
+  );
+
+  expect(result.values).toEqual({
+    title: "Meu título",
+    publisher: "Editora externa",
+    authors: "Ada Lovelace",
+  });
+  expect(result.states.title.suggestion).toEqual({
+    value: "Título externo",
+    provenance: google,
+    identity: "isbn:9780261102217",
+  });
+  expect(result.states.publisher.origin).toBe("external");
+  expect(result.states.publisher.previous?.value).toBe("");
+  expect(provenanceForPayload(result.states)).toEqual({
+    publisher: google,
+    authors: google,
+  });
 });
 
 it("accepts, restores, or rejects a suggestion without merging values", () => {
