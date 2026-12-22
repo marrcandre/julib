@@ -101,11 +101,11 @@
 
 **Arquivos:** testes existentes de ISBN, câmera, enriquecimento, imports, proveniência, schema, idempotência e interface; `docs/backlog.md`, `docs/implementation-status.md`, `docs/operations.md`, changelog/notas de release apenas quando apropriado; atualizar brief/evidências vinculados.
 
-- [ ] Executar suíte backend completa, Vitest, build e Playwright local isolado; nunca reutilizar banco persistente com dados reais.
-- [ ] Fazer revisão independente, corrigir achados críticos/importantes com TDD e repetir verificações pertinentes.
-- [ ] Registrar medições apenas se a execução dos fluxos revelar duplicidade/custo; não ampliar auditoria de performance.
-- [ ] Atualizar documentação com arquitetura, limite de sessionStorage ao ciclo da aba, retry/recibo e lista de testes executados.
-- [ ] Parar para homologação local do usuário; T7/T8 não são executados nesta etapa.
+- [x] Executar suíte backend completa, Vitest, build e Playwright local isolado; nunca reutilizar banco persistente com dados reais.
+- [x] Fazer revisão independente, corrigir achados críticos/importantes com TDD e repetir verificações pertinentes.
+- [x] Registrar medições apenas se a execução dos fluxos revelar duplicidade/custo; não ampliar auditoria de performance.
+- [x] Atualizar documentação com arquitetura, limite de sessionStorage ao ciclo da aba, retry/recibo e lista de testes executados.
+- [x] Parar para homologação local do usuário; T7/T8 não são executados nesta etapa.
 
 ## T7 — Homologação local (aguarda usuário)
 
