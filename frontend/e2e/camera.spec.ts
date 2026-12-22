@@ -47,7 +47,8 @@ test("camera reads ISBN automatically without saving or overwriting selected dat
           page_count: 320,
         },
       ];
-    }
+    } else if (url.pathname.endsWith("/registrations"))
+      json = { book_id: 58, copy_id: 1, number: 1 };
     return route.fulfill({ json });
   });
   await page.goto("/livros");

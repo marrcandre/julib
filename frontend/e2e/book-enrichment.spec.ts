@@ -17,7 +17,7 @@ test("reviews and applies one book through the isolated same-origin API fixture"
   await page.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    apiRequests.push(`${request.method()} ${url.origin}${url.pathname}`);
+    apiRequests.push(url.href);
     if (url.pathname.endsWith("/session")) {
       await route.fulfill({
         json: {
@@ -116,10 +116,12 @@ test("reviews and applies one book through the isolated same-origin API fixture"
     preview_token: "fixture-signed-token",
     selected_fields: ["publisher"],
   });
+  const appOrigin = new URL(page.url()).origin;
   expect(
-    apiRequests.every((request) =>
-      request.includes("http://127.0.0.1:5173/api/v1/"),
-    ),
+    apiRequests.every((request) => {
+      const url = new URL(request, appOrigin);
+      return url.origin === appOrigin && url.pathname.startsWith("/api/v1/");
+    }),
   ).toBe(true);
   expect(
     apiRequests.filter((request) =>

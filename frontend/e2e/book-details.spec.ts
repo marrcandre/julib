@@ -374,7 +374,12 @@ test("book and copy editing preserve returned loan history on the real API", asy
 }) => {
   const { readFileSync } = await import("node:fs");
   await context.addCookies([
-    JSON.parse(readFileSync("../.superpowers/e2e-session.json", "utf8")),
+    JSON.parse(
+      readFileSync(
+        process.env.E2E_SESSION_PATH ?? "../.superpowers/e2e-session.json",
+        "utf8",
+      ),
+    ),
   ]);
   const session = await (await page.request.get("/api/v1/session")).json();
   const libraryId = session.libraries[0].id;

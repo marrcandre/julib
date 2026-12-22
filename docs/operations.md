@@ -2,6 +2,12 @@
 
 Operação ativa: aplicação publicada e integrações configuradas. O backup de produção de 19/11/2026 foi descriptografado, verificado e restaurado em PostgreSQL 17.11 descartável, conforme o [registro operacional](#validação-operacional--19112026). O workflow de backup permanece desativado manualmente e `DEPLOY_ENABLED=false`. A automação futura está proposta no [backlog](backlog.md#automatizar-backups-de-produção-e-validar-recuperação-periódica). Consulte também o histórico de implementação e a [auditoria de requisitos](reviews/2026-11-05-requisitos-e-proximas-entregas.md), cujos registros refletem as datas indicadas.
 
+## Cadastro bibliográfico assistido — candidata v0.9.0 — 22/12/2026
+
+O cadastro mantém `GET /search` e os fluxos existentes de ISBN, texto e câmera. Sugestões e proveniência são revisadas por campo no frontend; valores manuais permanecem separados dos dados externos até a confirmação. A recuperação de uma resposta perdida grava o corpo exato da operação em `sessionStorage` antes do POST, com chave idempotente e contexto de usuário/biblioteca. A outbox dura somente na origem e aba atuais e permanece vinculada ao contexto original; ela não é apresentada para outra identidade ou biblioteca nem repete a gravação automaticamente. Depois da recarga, a interface permite repetir somente a operação incerta com a mesma chave e corpo; recibos, fingerprints e estado de reconciliação do backend evitam duplicação e orientam a confirmação pelo catálogo. Não há endpoint nem migration novos.
+
+Validação da branch de homologação: backend 519 aprovados/1 ignorado; Vitest 120 aprovados; Playwright 87 aprovados com API local e PostgreSQL descartável em portas alternativas; Vue/TypeScript/Vite build; Ruff, formatação, mypy, Django checks, migration check e OpenAPI/tipos alinhados. `uv audit` e `npm audit` não encontraram vulnerabilidades conhecidas após a atualização de dependências. A revisão independente final é registrada no ledger da tarefa. Esta seção descreve somente o candidato local: não houve migration, publicação, release ou deploy de produção.
+
 ## Configuração privada
 
 Copie `.env.example` para `.env`; não publique esse arquivo. `ALLOWED_EMAILS` contém os dois e-mails verificados pelo Google; `ADMIN_EMAIL` é um deles. Apenas essa conta recebe staff/superuser para o Django Admin. Sessões continuam sujeitas à allowlist em cada chamada; remover um e-mail bloqueia a API imediatamente.

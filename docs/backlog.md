@@ -11,10 +11,12 @@ Três investigações independentes, não executadas nesta preparação do sandb
 
 ### Investigar vulnerabilidades de dependências de desenvolvimento do frontend
 
-- [ ] Identificar a cadeia de dependências afetada (incluindo Vitest/tinypool) e confirmar avisos e versões corrigidas por fontes oficiais.
-- [ ] Planejar atualização mínima compatível e validar testes/build; não executar `npm audit fix` indiscriminadamente.
+- [x] Identificar a cadeia de dependências afetada (incluindo Vitest/tinypool) e confirmar os avisos e a correção com `npm audit` e `uv audit`.
+- [x] Planejar atualização mínima compatível e validar testes/build; não executar `npm audit fix` indiscriminadamente.
 
 Auditoria em 09/12/2026: `npm audit --omit=dev` encontrou zero vulnerabilidades. A auditoria completa encontrou 11 no grafo de desenvolvimento (8 moderadas, 1 alta e 2 críticas), incluindo Vitest/`@vitest/mocker`/`tinypool`, `glob`/`minimatch` e `ws`. A atualização sugerida para Vitest é major; a atualização permanece pendente de análise de compatibilidade e não foi aplicada nesta release. `uv audit --locked` e `uv audit --locked --no-dev` não encontraram vulnerabilidades conhecidas.
+
+Atualização local em 22/12/2026: Django foi atualizado para 5.2.20 e as ferramentas frontend para Vite 6.4.6, Vitest 4.1.12, jsdom 31.3.0 e vue-tsc 3.4.4. A suíte frontend e o build passaram após as atualizações; `npm audit` completo e `uv audit --locked` reportaram zero vulnerabilidades conhecidas. A atualização Node.js não faz parte desta correção; inventário de bancos e volumes segue pendente.
 
 ### Inventariar bancos e volumes PostgreSQL locais
 
