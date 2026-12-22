@@ -19,7 +19,14 @@ for (const width of [393, 1280])
       language: "pt",
       page_count: null,
       cover_url: "",
-      provenance: { title: { source: "google", source_id: "google-volume" } },
+      provenance: {
+        title: {
+          source: "google",
+          source_id: "google-volume",
+          url: "https://books.google.com/books?id=google-volume",
+          alternatives: [],
+        },
+      },
     };
     const enriched = {
       ...base,
@@ -29,11 +36,17 @@ for (const width of [393, 1280])
       cover_url: "https://covers.openlibrary.org/b/id/999-L.jpg?default=false",
       provenance: {
         ...base.provenance,
-        page_count: { source: "openlibrary", source_id: "ISBN:9788535914849" },
+        page_count: {
+          source: "openlibrary",
+          source_id: "ISBN:9788535914849",
+          url: "",
+          alternatives: [],
+        },
         cover_url: {
           source: "openlibrary",
           source_id: "ISBN:9788535914849",
           url: "https://covers.openlibrary.org/b/id/999-L.jpg?default=false",
+          alternatives: [],
         },
       },
       metadata_attribution_name: "Google Books",
@@ -58,6 +71,8 @@ for (const width of [393, 1280])
           user_id: 1,
           name: "Teste",
           library: "Casa",
+          libraries: [{ id: 7, name: "Casa", role: "admin" }],
+          can_create_libraries: false,
           technical: false,
           csrf: "test",
           catalog_view: "covers",
@@ -170,6 +185,8 @@ test("late enrichment never overwrites a manual draft", async ({ page }) => {
         user_id: 1,
         name: "Teste",
         library: "Casa",
+        libraries: [{ id: 7, name: "Casa", role: "admin" }],
+        can_create_libraries: false,
         technical: false,
         csrf: "test",
       };

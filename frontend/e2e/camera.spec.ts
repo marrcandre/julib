@@ -26,6 +26,8 @@ test("camera reads ISBN automatically without saving or overwriting selected dat
         email: "test@example.com",
         technical: false,
         library: "Teste",
+        libraries: [{ id: 7, name: "Teste", role: "admin" }],
+        can_create_libraries: false,
         csrf: "test",
         avatar_url: "",
       };
@@ -45,7 +47,8 @@ test("camera reads ISBN automatically without saving or overwriting selected dat
           page_count: 320,
         },
       ];
-    }
+    } else if (url.pathname.endsWith("/registrations"))
+      json = { book_id: 58, copy_id: 1, number: 1 };
     return route.fulfill({ json });
   });
   await page.goto("/livros");
@@ -113,6 +116,8 @@ test("camera permission denial keeps manual registration available", async ({
             email: "test@example.com",
             technical: false,
             library: "Teste",
+            libraries: [{ id: 7, name: "Teste", role: "admin" }],
+            can_create_libraries: false,
             csrf: "test",
             avatar_url: "",
           }
@@ -131,6 +136,145 @@ test("camera permission denial keeps manual registration available", async ({
   );
   await expect(page.locator("video")).toHaveCount(0);
   await expect(page.getByLabel("Título *", { exact: true })).toBeEditable();
+});
+
+test("a new camera scan exits an earlier ISBN metadata review", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.CAMERA_FIXTURE,
+    "Requires synthetic camera launch configuration",
+  );
+  const searches: string[] = [];
+  const candidate = {
+    title: "Título do catálogo",
+    subtitle: "",
+    description: "",
+    subjects: [],
+    authors: ["Tolkien"],
+    isbn: "9780261102217",
+    source: "google",
+    source_id: "test",
+    page_count: 320,
+  };
+  await page.route("**/api/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    let json: unknown = [];
+    if (url.pathname.endsWith("/session"))
+      json = {
+        user_id: 1,
+        name: "Teste",
+        email: "test@example.com",
+        technical: false,
+        library: "Teste",
+        libraries: [{ id: 7, name: "Teste", role: "admin" }],
+        can_create_libraries: false,
+        csrf: "test",
+        avatar_url: "",
+      };
+    else if (url.pathname.endsWith("/books")) json = { items: [], total: 0 };
+    else if (url.pathname.endsWith("/search")) {
+      searches.push(url.searchParams.get("q") || "");
+      json = [candidate];
+    }
+    return route.fulfill({ json });
+  });
+
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Escanear ISBN" }).click();
+  await expect.poll(() => searches.length).toBe(1);
+  await page
+    .getByRole("button", { name: /Título do catálogo.*Tolkien/ })
+    .click();
+
+  const dialog = page.getByRole("dialog", { name: "Cadastrar livro" });
+  const title = dialog.getByLabel("Título *", { exact: true });
+  await title.fill("Título manual");
+  await dialog.getByLabel("ISBN", { exact: true }).fill("9780306406157");
+  await dialog.getByRole("button", { name: "Buscar metadados" }).click();
+  await expect.poll(() => searches.length).toBe(2);
+  expect(searches[1]).toBe("isbn:9780306406157");
+
+  await dialog
+    .getByRole("button", { name: "Ler outro código", exact: true })
+    .click();
+  await expect.poll(() => searches.length).toBe(3);
+  expect(searches[2]).toBe("isbn:9780261102217");
+  await dialog
+    .getByRole("button", { name: /Título do catálogo.*Tolkien/ })
+    .click();
+
+  await expect(title).toHaveValue("Título do catálogo");
+  await expect(
+    dialog.getByRole("group", { name: "Sugestão para Título" }),
+  ).toHaveCount(0);
+});
+
+test("a repeated scan coalesces while the same ISBN request is pending", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.CAMERA_FIXTURE,
+    "Requires synthetic camera launch configuration",
+  );
+  let searchCalls = 0;
+  let releaseSearch = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseSearch = resolve;
+  });
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/session"))
+      return route.fulfill({
+        json: {
+          user_id: 1,
+          name: "Teste",
+          email: "test@example.com",
+          technical: false,
+          library: "Teste",
+          libraries: [{ id: 7, name: "Teste", role: "admin" }],
+          can_create_libraries: false,
+          csrf: "test",
+          avatar_url: "",
+        },
+      });
+    if (url.pathname.endsWith("/books"))
+      return route.fulfill({ json: { items: [], total: 0 } });
+    if (url.pathname.endsWith("/search")) {
+      searchCalls += 1;
+      await gate;
+      return route.fulfill({
+        json: [
+          {
+            title: "O Hobbit",
+            authors: ["Tolkien"],
+            isbn: "9780261102217",
+            source: "google",
+            source_id: "test",
+          },
+        ],
+      });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.goto("/livros");
+  await page
+    .getByRole("button", { name: "Adicionar livro", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Escanear ISBN" }).click();
+  try {
+    await expect.poll(() => searchCalls).toBe(1);
+    await page
+      .getByRole("button", { name: "Ler outro código", exact: true })
+      .click();
+    await page.waitForTimeout(500);
+    expect(searchCalls).toBe(1);
+  } finally {
+    releaseSearch();
+  }
 });
 
 test("closing while camera permission is pending stops the late stream", async ({
@@ -162,6 +306,8 @@ test("closing while camera permission is pending stops the late stream", async (
             email: "test@example.com",
             technical: false,
             library: "Teste",
+            libraries: [{ id: 7, name: "Teste", role: "admin" }],
+            can_create_libraries: false,
             csrf: "test",
             avatar_url: "",
           }

@@ -1,12 +1,12 @@
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
+const e2eSessionPath =
+  process.env.E2E_SESSION_PATH || "../.superpowers/e2e-session.json";
 test("catalog, location and loan roundtrip on real API", async ({
   page,
   context,
 }) => {
-  await context.addCookies([
-    JSON.parse(readFileSync("../.superpowers/e2e-session.json", "utf-8")),
-  ]);
+  await context.addCookies([JSON.parse(readFileSync(e2eSessionPath, "utf-8"))]);
   await page.goto("/");
   await expect(page).toHaveURL(/\/livros(?:\?.*)?$/);
   await expect(
@@ -24,7 +24,10 @@ test("catalog, location and loan roundtrip on real API", async ({
   const title = "Livro E2E " + Date.now();
   await page.getByLabel("Título *", { exact: true }).fill(title);
   await page.getByLabel("Autores *").fill("Autora de teste");
-  await expect(page.getByLabel("Subtítulo")).toHaveAttribute("maxlength", "500");
+  await expect(page.getByLabel("Subtítulo")).toHaveAttribute(
+    "maxlength",
+    "500",
+  );
   await expect(page.getByLabel("Sinopse")).toHaveAttribute(
     "maxlength",
     "20000",
@@ -35,9 +38,7 @@ test("catalog, location and loan roundtrip on real API", async ({
   );
   await page.getByLabel("Subtítulo").fill("Subtítulo cadastrado");
   await page.getByLabel("Sinopse").fill("Sinopse cadastrada manualmente.");
-  await page
-    .getByLabel("Categorias / Assuntos")
-    .fill("História\nLiteratura");
+  await page.getByLabel("Categorias / Assuntos").fill("História\nLiteratura");
   await page.getByRole("button", { name: "Salvar", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await expect(
@@ -54,7 +55,9 @@ test("catalog, location and loan roundtrip on real API", async ({
   expect(book.subjects).toEqual(["História", "Literatura"]);
   await page.goto(`/livros/${book.id}`);
   await page.getByRole("button", { name: "Editar livro sem capa" }).click();
-  await expect(page.getByLabel("Subtítulo")).toHaveValue("Subtítulo cadastrado");
+  await expect(page.getByLabel("Subtítulo")).toHaveValue(
+    "Subtítulo cadastrado",
+  );
   await expect(page.getByLabel("Descrição e sinopse")).toHaveValue(
     "Sinopse cadastrada manualmente.",
   );
@@ -120,22 +123,28 @@ test("mobile layout and theme preference", async ({ page }) => {
   ).toBeVisible();
 });
 
-test("lost registration response can be retried without duplicating a copy", async ({
+test("lost registration response survives reload and retries the exact operation", async ({
   page,
   context,
 }) => {
-  await context.addCookies([
-    JSON.parse(readFileSync("../.superpowers/e2e-session.json", "utf-8")),
-  ]);
-  let dropped = false;
+  await context.addCookies([JSON.parse(readFileSync(e2eSessionPath, "utf-8"))]);
+  const requestBodies: string[] = [];
+  let storedBeforeFirstPost = false;
   await page.route("**/api/v1/registrations", async (route) => {
-    if (!dropped) {
-      dropped = true;
+    requestBodies.push(route.request().postData() || "");
+    if (requestBodies.length === 1) {
+      storedBeforeFirstPost = await page.evaluate(() =>
+        Object.keys(sessionStorage).some((key) =>
+          key.startsWith("julib:registration:v1:"),
+        ),
+      );
       await route.fetch();
       await route.abort("failed");
     } else await route.continue();
   });
-  await page.goto("/livros?novo=1");
+  await page.goto("/livros");
+  await page.getByRole("button", { name: "Adicionar livro" }).click();
+  await page.getByRole("menuitem", { name: "Cadastro manual" }).click();
   const title = "Retry E2E " + Date.now();
   await page.getByLabel("Título *", { exact: true }).fill(title);
   await page.getByLabel("Autores *").fill("Autora de teste");
@@ -143,8 +152,21 @@ test("lost registration response can be retried without duplicating a copy", asy
   await expect(page.getByRole("dialog").getByRole("alert")).toContainText(
     "Não foi possível confirmar",
   );
-  await page.getByRole("button", { name: "Salvar", exact: true }).click();
+  expect(storedBeforeFirstPost).toBe(true);
+  expect(requestBodies).toHaveLength(1);
+  await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).not.toBeVisible();
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Retomar cadastro" }),
+  ).toBeVisible();
+  expect(requestBodies).toHaveLength(1);
+  await page.getByRole("button", { name: "Retomar cadastro" }).click();
+  await expect(page.getByLabel("Título *", { exact: true })).toHaveValue(title);
+  await page.getByRole("button", { name: "Tentar novamente" }).click();
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  expect(requestBodies).toHaveLength(2);
+  expect(requestBodies[1]).toBe(requestBodies[0]);
   const libraryId = new URL(page.url()).pathname.split("/")[2];
   const response = await page.request.get(
     "/api/v1/books?q=" + encodeURIComponent(title),
@@ -156,4 +178,78 @@ test("lost registration response can be retried without duplicating a copy", asy
   expect(data.items[0].subtitle).toBe("");
   expect(data.items[0].description).toBe("");
   expect(data.items[0].subjects).toEqual([]);
+});
+
+test("unavailable session storage prevents the first registration POST", async ({
+  page,
+  context,
+}) => {
+  await context.addCookies([JSON.parse(readFileSync(e2eSessionPath, "utf-8"))]);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("Storage blocked", "SecurityError");
+      },
+    });
+  });
+  let registrations = 0;
+  await page.route("**/api/v1/registrations", async (route) => {
+    registrations += 1;
+    await route.continue();
+  });
+  await page.goto("/livros");
+  await page.getByRole("button", { name: "Adicionar livro" }).click();
+  await page.getByRole("menuitem", { name: "Cadastro manual" }).click();
+  await page.getByLabel("Título *", { exact: true }).fill("Sem storage");
+  await page.getByLabel("Autores *").fill("Autora de teste");
+  await expect(
+    page.getByRole("button", { name: "Salvar", exact: true }),
+  ).toBeDisabled();
+  await expect(page.getByRole("dialog").getByRole("alert")).toContainText(
+    "armazenamento desta sessão",
+  );
+  expect(registrations).toBe(0);
+});
+
+test("corrupt outbox blocks a new registration until the catalog is checked", async ({
+  page,
+  context,
+}) => {
+  await context.addCookies([JSON.parse(readFileSync(e2eSessionPath, "utf-8"))]);
+  let registrations = 0;
+  await page.route("**/api/v1/registrations", async (route) => {
+    registrations += 1;
+    await route.continue();
+  });
+  await page.goto("/livros");
+  await expect(page).toHaveURL(/\/bibliotecas\/\d+\/livros(?:\?.*)?$/);
+  const identity = await page.evaluate(async () => {
+    const response = await fetch("/api/v1/session");
+    const session = (await response.json()) as { user_id: number };
+    const libraryId = Number(window.location.pathname.split("/")[2]);
+    return { userId: session.user_id, libraryId };
+  });
+  await page.evaluate(({ userId, libraryId }) => {
+    sessionStorage.setItem(
+      `julib:registration:v1:${userId}:${libraryId}`,
+      "{broken json",
+    );
+  }, identity);
+  const storageKey = `julib:registration:v1:${identity.userId}:${identity.libraryId}`;
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), storageKey),
+  ).toBe("{broken json");
+  await page.reload();
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), storageKey),
+  ).toBe("{broken json");
+  await expect(page.getByText(/confira o catálogo/i)).toBeVisible();
+  await page.getByRole("button", { name: "Adicionar livro" }).click();
+  await page.getByRole("menuitem", { name: "Cadastro manual" }).click();
+  await expect(page.getByLabel("Título *", { exact: true })).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Salvar", exact: true }),
+  ).toBeDisabled();
+  expect(registrations).toBe(0);
 });

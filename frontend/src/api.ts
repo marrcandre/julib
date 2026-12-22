@@ -3,6 +3,7 @@ export type Tag = components["schemas"]["TagOut"];
 export type Location = components["schemas"]["LocationOut"];
 export type Copy = components["schemas"]["CopyOut"];
 export type Book = components["schemas"]["BookOut"];
+export type SearchCandidate = components["schemas"]["SearchCandidateOut"];
 export type Person = components["schemas"]["PersonOut"];
 export type Loan = components["schemas"]["LoanOut"];
 export type EnrichmentField =
@@ -80,7 +81,11 @@ export async function api<T = unknown>(
       cache: "no-store",
     });
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") throw error;
+    if (
+      requestOptions.signal?.aborted ||
+      (error instanceof Error && error.name === "AbortError")
+    )
+      throw error;
     throw new ApiError(
       "Não foi possível confirmar o resultado. Reconecte e tente novamente; uma gravação pode ter sido concluída.",
     );

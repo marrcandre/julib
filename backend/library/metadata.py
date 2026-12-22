@@ -8,6 +8,40 @@ SUBTITLE_MAX_LENGTH = 500
 DESCRIPTION_MAX_LENGTH = 20_000
 SUBJECTS_MAX_ITEMS = 50
 SUBJECT_MAX_LENGTH = 200
+PROVENANCE_URL_MAX_LENGTH = 1000
+PROVENANCE_FIELDS = frozenset(
+    {
+        "title",
+        "subtitle",
+        "authors",
+        "publisher",
+        "year",
+        "language",
+        "edition",
+        "page_count",
+        "description",
+        "subjects",
+        "cover_url",
+    }
+)
+
+
+def normalize_authors(value: Any) -> list[str]:
+    if not isinstance(value, list) or not value:
+        raise ValidationError("Informe título e autor.")
+    authors: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ValidationError("Cada autor deve ser um texto.")
+        author = " ".join(item.split())
+        if not author:
+            raise ValidationError("Informe título e autor.")
+        key = author.casefold()
+        if key not in seen:
+            authors.append(author)
+            seen.add(key)
+    return authors
 
 
 def normalize_subjects(value: Any) -> list[str]:

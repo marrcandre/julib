@@ -1,10 +1,30 @@
 import { it, expect } from "vitest";
 import { mount } from "@vue/test-utils";
 import BookCard from "../src/components/BookCard.vue";
-import { canonicalIsbn } from "../src/isbn";
+import { canonicalIsbn, normalizeIsbn, trimIsbnWhitespace } from "../src/isbn";
 it("normalizes ISBN-10 to matching ISBN-13 for duplicate confirmation", () => {
   expect(canonicalIsbn("0-261-10221-4")).toBe("9780261102217");
   expect(canonicalIsbn("9780261102217")).toBe("9780261102217");
+});
+it("validates and normalizes ISBN-10/13 using checksum and edition identity", () => {
+  expect(normalizeIsbn("0-261-10221-4")).toBe("9780261102217");
+  expect(normalizeIsbn("978 0 261 10221 7")).toBe("9780261102217");
+  expect(normalizeIsbn("978\u00a00261102217")).toBe("9780261102217");
+  expect(normalizeIsbn("978\t0261102217")).toBe("9780261102217");
+  expect(normalizeIsbn("978\ufeff0261102217")).toBe("9780261102217");
+  expect(normalizeIsbn("978\u00850261102217")).toBe("9780261102217");
+  expect(trimIsbnWhitespace("\ufeffisbn:9780261102217")).toBe(
+    "isbn:9780261102217",
+  );
+  expect(trimIsbnWhitespace("\u0085isbn:9780261102217")).toBe(
+    "isbn:9780261102217",
+  );
+  expect(normalizeIsbn("080442957X")).toBe("9780804429573");
+  expect(normalizeIsbn("9780261102218")).toBeNull();
+  expect(normalizeIsbn("978026110221")).toBeNull();
+  expect(normalizeIsbn("not an ISBN")).toBeNull();
+  expect(normalizeIsbn("978026110221²")).toBeNull();
+  expect(normalizeIsbn("")).toBeNull();
 });
 it("shows public tags and availability without copy details", () => {
   const wrapper = mount(BookCard, {

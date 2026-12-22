@@ -22,6 +22,25 @@ it("does not claim nothing saved when a write response is lost", async () => {
   ).rejects.toThrow("Não foi possível confirmar");
 });
 
+it("forwards request cancellation and preserves the abort error", async () => {
+  const controller = new AbortController();
+  const fetchMock = vi.fn(
+    (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("Aborted", "AbortError")),
+        );
+      }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  const pending = api("/search?q=livro", { signal: controller.signal });
+  controller.abort();
+
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(fetchMock.mock.calls[0][1]?.signal).toBe(controller.signal);
+});
+
 it("sends the active route library with API requests", async () => {
   const originalPath = window.location.pathname;
   window.history.replaceState({}, "", "/bibliotecas/42/emprestimos");

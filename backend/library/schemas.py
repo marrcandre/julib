@@ -3,10 +3,11 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from ninja import Schema
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from .metadata import (
     DESCRIPTION_MAX_LENGTH,
+    PROVENANCE_URL_MAX_LENGTH,
     SUBJECT_MAX_LENGTH,
     SUBJECTS_MAX_ITEMS,
     SUBTITLE_MAX_LENGTH,
@@ -87,10 +88,12 @@ class EnrichmentApplyOut(Schema):
 
 
 class ProvenanceEntry(Schema):
+    model_config = ConfigDict(extra="forbid")
+
     alternatives: list[str] = Field(default_factory=list, max_length=4)
-    source: str = Field(max_length=40)
+    source: str = Field(min_length=1, max_length=40)
     source_id: str = Field(default="", max_length=300)
-    url: str = Field(default="", max_length=1000)
+    url: str = Field(default="", max_length=PROVENANCE_URL_MAX_LENGTH)
     record_type: Literal["edition", "work"] | None = None
 
 
@@ -113,6 +116,30 @@ class BookIn(Schema):
     source: str = ""
     source_id: str = ""
     tag_ids: list[int] = Field(default_factory=list)
+
+
+class SearchCandidateOut(Schema):
+    """Unpersisted bibliographic metadata returned by the shared search flow."""
+
+    title: str
+    subtitle: str = ""
+    description: str = ""
+    subjects: list[str] = Field(default_factory=list)
+    authors: list[str] = Field(default_factory=list)
+    isbn: str = ""
+    publisher: str = ""
+    edition: str = ""
+    year: str = ""
+    language: str = ""
+    page_count: int | None = None
+    cover_url: str = ""
+    source: str = ""
+    source_id: str = ""
+    provenance: dict[str, ProvenanceEntry] = Field(default_factory=dict)
+    metadata_attribution_name: str = ""
+    metadata_attribution_url: str = ""
+    attribution_name: str = ""
+    attribution_url: str = ""
 
 
 class CopyIn(Schema):

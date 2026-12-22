@@ -8,7 +8,12 @@ for (const width of [393, 1280])
   }) => {
     await page.setViewportSize({ width, height: 852 });
     await context.addCookies([
-      JSON.parse(readFileSync("../.superpowers/e2e-session.json", "utf-8")),
+      JSON.parse(
+        readFileSync(
+          process.env.E2E_SESSION_PATH ?? "../.superpowers/e2e-session.json",
+          "utf-8",
+        ),
+      ),
     ]);
     await page.goto("/livros");
     const libraryHeaders = () => ({

@@ -1,3 +1,11 @@
+## Cadastro bibliográfico assistido — v0.9.0 em homologação local — 22/12/2026
+
+T1 a T6 estão concluídas e aprovadas; a revisão independente integrada não encontrou achados. A branch `codex/julib-v0.9.0-cadastro-bibliografico` permanece separada de `main`. O candidato inclui busca por ISBN/texto/câmera, revisão de metadados por campo, proveniência, cadastro idempotente e recuperação explícita de uma operação incerta após recarga. A recuperação usa `sessionStorage` no mesmo contexto de origem e aba, vinculada ao usuário e à biblioteca; não há retry automático. O backend valida recibos e a mesma chave/identidade da operação antes de concluir a reconciliação.
+
+Não foram adicionados endpoints nem migrations para o cadastro. A validação local concluída inclui 519 testes backend aprovados e 1 ignorado, 120 testes frontend, 87 jornadas E2E, lint/formatação Python, mypy, checks Django e migration check, build Vue/TypeScript/Vite, schema OpenAPI comparado byte a byte com os tipos gerados, e auditorias `uv audit`/`npm audit` sem vulnerabilidades conhecidas. As dependências atualizadas para corrigir os avisos foram Django 5.2.20, Vite 6.4.6, Vitest 4.1.12, jsdom 31.3.0 e vue-tsc 3.4.4. O PostgreSQL E2E foi descartável e isolado em `127.0.0.1:55439`; a câmera usou fixture sintética local.
+
+Nenhum merge, tag, release, deploy ou migration de produção foi executado. A próxima etapa é homologação manual local pelo usuário; T8 permanece fora do escopo desta execução.
+
 ## Preparação da interface de enriquecimento — v0.8.0 — 09/12/2026
 
 Implementado na branch `codex/julib-v0-8-enrichment`: catálogo de livros incompletos, preview de candidatos e edições, seleção por campo e aplicação individual sequencial em lotes de até dez. Controles de quota, cooldown/circuit e reservas ficam no PostgreSQL; recibos guardam identificadores, hashes e estados, sem candidatos ou valores bibliográficos. A migration `0020` é aditiva e mantém as novas tabelas sem acesso de clientes; o procedimento `secure_database --tables` concede permissões somente à role `julib_app`. Capas são aplicadas como URLs externas validadas, sem upload Cloudinary.

@@ -5,6 +5,7 @@ import {
   type Situation,
 } from "../catalog-options";
 import CatalogPagination from "../components/CatalogPagination.vue";
+import MetadataFieldReview from "../components/MetadataFieldReview.vue";
 import {
   pageForOffset,
   sizeForLayout,
@@ -29,7 +30,28 @@ import {
   computed,
   type Ref,
 } from "vue";
-import { canonicalIsbn, isbnFromBarcode } from "../isbn";
+import {
+  canonicalIsbn,
+  isbnFromBarcode,
+  normalizeIsbn,
+  trimIsbnWhitespace,
+} from "../isbn";
+import {
+  acceptSuggestion,
+  createFieldStates,
+  fieldStatesFromExternalValues,
+  invalidateFieldIdentity,
+  markFieldManual,
+  metadataFields,
+  normalizeAuthors,
+  provenanceForPayload,
+  rejectSuggestion,
+  restorePrevious,
+  reviewCandidateFields,
+  type MetadataField,
+  type FieldProvenance,
+  type MetadataValue,
+} from "../registration-fields";
 import { useRoute, useRouter, onBeforeRouteLeave } from "vue-router";
 import {
   readCatalogQuery,
@@ -51,10 +73,26 @@ import {
   post,
   locationLabel,
   type Book,
+  type SearchCandidate,
   type Location,
   type Tag,
   type Session,
 } from "../api";
+import {
+  clearRegistrationReconciliation,
+  clearRegistrationOutbox,
+  createRegistrationEnvelope,
+  isValidRegistrationReceipt,
+  markRegistrationReconciliation,
+  prepareRegistrationAttempt,
+  readRegistrationReconciliation,
+  readRegistrationOutbox,
+  registrationOutboxKey,
+  writeRegistrationOutbox,
+  type RegistrationContext,
+  type RegistrationEnvelope,
+  type RegistrationIn,
+} from "../registration-outbox";
 import {
   BrowserMultiFormatReader,
   type IScannerControls,
@@ -68,6 +106,7 @@ const rows = ref(savedPagination.rows),
 const resultsRoot = ref<HTMLElement>();
 let catalogReady = false;
 let disposed = false;
+let registrationGeneration = 0;
 const catalogLoaded = ref(false);
 const catalogUpdating = ref(false);
 const catalogError = ref("");
@@ -135,10 +174,18 @@ watch(catalogView, (view) => {
 });
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let loadVersion = 0;
-let selectionVersion = 0;
 const enriching = ref(false);
-const pendingRegistration = ref<Record<string, unknown> | null>(null);
-const operationKey = ref(crypto.randomUUID());
+type RegistrationOutboxStatus =
+  | "no-context"
+  | "ready"
+  | "pending"
+  | "reconcile"
+  | "corrupt"
+  | "unavailable"
+  | "cleanup";
+const pendingRegistration = ref<RegistrationEnvelope | null>(null);
+const registrationOutboxStatus = ref<RegistrationOutboxStatus>("no-context");
+const operationKey = ref<string>(crypto.randomUUID());
 const router = useRouter();
 const route = useRoute(),
   books = ref<Book[]>([]),
@@ -149,6 +196,24 @@ const libraryBooksPath = computed(() =>
     ? `/bibliotecas/${route.params.libraryId}/livros`
     : "/livros",
 );
+const registrationContext = computed<RegistrationContext | null>(() => {
+  const userId = session?.value?.user_id;
+  const rawLibraryId = String(route.params.libraryId || "");
+  if (
+    !Number.isSafeInteger(userId) ||
+    (userId ?? 0) < 1 ||
+    !/^[1-9]\d*$/.test(rawLibraryId)
+  )
+    return null;
+  const libraryId = Number(rawLibraryId);
+  return Number.isSafeInteger(libraryId)
+    ? { userId: userId as number, libraryId }
+    : null;
+});
+const registrationScopeKey = computed(() => {
+  const context = registrationContext.value;
+  return context ? registrationOutboxKey(context) : "";
+});
 const initialCatalog = readCatalogQuery(
   route.query,
   readCatalogOrder(session?.value?.user_id),
@@ -179,14 +244,29 @@ const error = ref(""),
   selectedCopies = ref<number[]>([]);
 const bulkOpen = ref(false),
   missingLocation = ref(initialCatalog.missing);
+watch(
+  formOpen,
+  () => {
+    registrationGeneration += 1;
+  },
+  { flush: "sync" },
+);
 const external = ref(""),
-  candidates = ref<Partial<Book>[]>([]),
+  candidates = ref<SearchCandidate[]>([]),
+  candidatesNeedEnrichment = ref(true),
   searching = ref(false),
+  metadataReviewMode = ref(false),
+  metadataReviewIdentity = ref(""),
+  metadataReviewStatus = ref(""),
+  metadataReviewStatusEl = ref<HTMLElement>(),
   camera = ref(false),
   video = ref<HTMLVideoElement | null>(null);
 let controls: IScannerControls | undefined,
   scanLocked = false,
-  cameraAttempt = 0;
+  cameraAttempt = 0,
+  searchGeneration = 0,
+  activeSearchKey = "",
+  activeSearchController: AbortController | undefined;
 const entryMethod = ref<"camera" | "search" | "manual">("search");
 const shareOpen = ref(false),
   shareActive = ref(false);
@@ -205,6 +285,42 @@ watch(message, (value) => {
   });
   message.value = "";
 });
+function searchIdentity(value: string): string {
+  const query = trimIsbnWhitespace(value);
+  const rawIsbn = query.toLowerCase().startsWith("isbn:")
+    ? trimIsbnWhitespace(query.slice(5))
+    : query;
+  const isbn = normalizeIsbn(rawIsbn);
+  return isbn ? `isbn:${isbn}` : `text:${query}`;
+}
+function cancelSearch() {
+  searchGeneration += 1;
+  activeSearchController?.abort();
+  activeSearchController = undefined;
+  activeSearchKey = "";
+  searching.value = false;
+  enriching.value = false;
+}
+watch(
+  external,
+  (value) => {
+    if (activeSearchController && searchIdentity(value) !== activeSearchKey)
+      cancelSearch();
+  },
+  { flush: "sync" },
+);
+watch(
+  formOpen,
+  (open) => {
+    if (!open) cancelSearch();
+  },
+  { flush: "sync" },
+);
+watch(
+  () => route.params.libraryId,
+  () => cancelSearch(),
+  { flush: "sync" },
+);
 const currentFilters = computed<CatalogFilters>(() => ({
   tag: tag.value,
   location: loc.value,
@@ -264,7 +380,6 @@ const blank = () => ({
   page_count: null as number | null,
   language: "",
   cover_url: "",
-  provenance: {} as Book["provenance"],
   metadata_attribution_name: "",
   metadata_attribution_url: "",
   attribution_name: "",
@@ -276,6 +391,493 @@ const blank = () => ({
 const form = ref(blank()),
   newTag = ref(""),
   shareUrl = ref("");
+const fieldStates = ref(createFieldStates());
+function registrationStorage(): Storage | null {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+function refreshRegistrationOutbox() {
+  const context = registrationContext.value;
+  pendingRegistration.value = null;
+  if (!context) {
+    registrationOutboxStatus.value = "no-context";
+    return;
+  }
+  const result = readRegistrationOutbox(registrationStorage(), context);
+  const reconciliation = readRegistrationReconciliation(
+    registrationStorage(),
+    context,
+  );
+  if (result.kind === "empty") {
+    if (
+      reconciliation.kind === "attempted" ||
+      reconciliation.kind === "marked"
+    ) {
+      registrationOutboxStatus.value = "reconcile";
+    } else if (reconciliation.kind === "invalid") {
+      registrationOutboxStatus.value = "corrupt";
+    } else if (reconciliation.kind === "unavailable") {
+      registrationOutboxStatus.value = "unavailable";
+    } else registrationOutboxStatus.value = "ready";
+  } else if (result.kind === "valid") {
+    pendingRegistration.value = result.envelope;
+    if (
+      reconciliation.kind === "empty" ||
+      (reconciliation.kind === "attempted" &&
+        reconciliation.key === result.envelope.key)
+    ) {
+      registrationOutboxStatus.value = "pending";
+    } else if (
+      reconciliation.kind === "marked" &&
+      reconciliation.key === result.envelope.key
+    ) {
+      registrationOutboxStatus.value = "reconcile";
+    } else {
+      registrationOutboxStatus.value =
+        reconciliation.kind === "unavailable" ? "unavailable" : "corrupt";
+    }
+    operationKey.value = result.envelope.key;
+  } else {
+    registrationOutboxStatus.value =
+      result.kind === "invalid" || reconciliation.kind === "invalid"
+        ? "corrupt"
+        : "unavailable";
+  }
+}
+const registrationOutboxMessage = computed(() => {
+  switch (registrationOutboxStatus.value) {
+    case "pending":
+      return "Um cadastro ainda não foi confirmado. Ele não será repetido automaticamente.";
+    case "reconcile":
+      return "O recibo indica dados diferentes ou um cadastro removido. Confira o catálogo antes de descartar esta pendência.";
+    case "corrupt":
+      return "A pendência local não pôde ser validada. Confira o catálogo antes de descartá-la.";
+    case "unavailable":
+      return "Não foi possível acessar o armazenamento desta sessão. O cadastro está bloqueado para evitar duplicidade.";
+    case "cleanup":
+      return "O cadastro foi confirmado, mas a pendência local não pôde ser removida. Confira o catálogo antes de continuar.";
+    case "no-context":
+      return "Não foi possível confirmar usuário e biblioteca ativos. O cadastro está bloqueado.";
+    case "ready":
+      return "";
+  }
+});
+const registrationFieldsLocked = computed(
+  () =>
+    busy.value ||
+    ["pending", "reconcile", "corrupt", "cleanup"].includes(
+      registrationOutboxStatus.value,
+    ),
+);
+const registrationLookupBlocked = computed(
+  () =>
+    busy.value ||
+    ["pending", "reconcile", "corrupt", "cleanup"].includes(
+      registrationOutboxStatus.value,
+    ),
+);
+const registrationCanSubmit = computed(() =>
+  ["ready", "pending"].includes(registrationOutboxStatus.value),
+);
+watch(
+  registrationScopeKey,
+  (key, previous) => {
+    if (previous && key !== previous) {
+      cancelSearch();
+      formOpen.value = false;
+      form.value = blank();
+      fieldStates.value = createFieldStates();
+      candidates.value = [];
+      metadataReviewMode.value = false;
+      metadataReviewIdentity.value = "";
+      metadataReviewStatus.value = "";
+    }
+    refreshRegistrationOutbox();
+  },
+  { immediate: true, flush: "sync" },
+);
+const pendingSuggestionFields = computed(() =>
+  metadataFields.filter((field) => !!fieldStates.value[field].suggestion),
+);
+let applyingExternalFields = false;
+const metadataFormValue: Record<MetadataField, () => MetadataValue> = {
+  title: () => form.value.title,
+  subtitle: () => form.value.subtitle,
+  authors: () => form.value.authors,
+  publisher: () => form.value.publisher,
+  year: () => form.value.year,
+  language: () => form.value.language,
+  edition: () => form.value.edition,
+  page_count: () => form.value.page_count,
+  description: () => form.value.description,
+  subjects: () => form.value.subjectsText,
+  cover_url: () => form.value.cover_url,
+};
+watch(
+  () => form.value.isbn,
+  (value, previous) => {
+    const normalized = normalizeIsbn(value);
+    const identity = normalized ? `isbn:${normalized}` : "";
+    for (const field of metadataFields) {
+      const state = fieldStates.value[field];
+      if (state.suggestion && state.suggestion.identity !== identity)
+        fieldStates.value[field] = rejectSuggestion(state);
+    }
+    if (
+      metadataReviewMode.value &&
+      searchIdentity(value) !== metadataReviewIdentity.value
+    ) {
+      metadataReviewMode.value = false;
+      metadataReviewIdentity.value = "";
+      metadataReviewStatus.value = "";
+      candidates.value = [];
+    }
+    if (
+      activeSearchController &&
+      searchIdentity(value) !== searchIdentity(previous)
+    )
+      cancelSearch();
+  },
+  { flush: "sync" },
+);
+watch(
+  () => metadataFields.map((field) => metadataFormValue[field]()),
+  (values, previous) => {
+    if (applyingExternalFields) return;
+    metadataFields.forEach((field, index) => {
+      if (values[index] !== previous[index])
+        fieldStates.value[field] = markFieldManual(fieldStates.value[field]);
+    });
+  },
+  { flush: "sync" },
+);
+function currentMetadataValues(): Record<MetadataField, MetadataValue> {
+  return Object.fromEntries(
+    metadataFields.map((field) => [field, metadataFormValue[field]()]),
+  ) as Record<MetadataField, MetadataValue>;
+}
+const metadataFormKeys: Record<MetadataField, keyof typeof form.value> = {
+  title: "title",
+  subtitle: "subtitle",
+  authors: "authors",
+  publisher: "publisher",
+  year: "year",
+  language: "language",
+  edition: "edition",
+  page_count: "page_count",
+  description: "description",
+  subjects: "subjectsText",
+  cover_url: "cover_url",
+};
+const metadataFieldLabels: Record<MetadataField, string> = {
+  title: "Título",
+  subtitle: "Subtítulo",
+  authors: "Autores",
+  publisher: "Editora",
+  year: "Ano",
+  language: "Idioma",
+  edition: "Edição",
+  page_count: "Número de páginas",
+  description: "Sinopse",
+  subjects: "Categorias / Assuntos",
+  cover_url: "URL da capa",
+};
+function setMetadataFieldValue(field: MetadataField, value: MetadataValue) {
+  applyingExternalFields = true;
+  form.value = {
+    ...form.value,
+    [metadataFormKeys[field]]: value,
+  } as typeof form.value;
+  applyingExternalFields = false;
+}
+function reconcileRegistrationIdentity() {
+  const normalized = normalizeIsbn(form.value.isbn);
+  const identity = normalized ? `isbn:${normalized}` : "";
+  const nextForm = { ...form.value } as Record<string, unknown>;
+  const nextStates = { ...fieldStates.value };
+  let removedExternalMetadata = false;
+  for (const field of metadataFields) {
+    const state = nextStates[field];
+    if (
+      state.origin === "external" &&
+      state.identity?.startsWith("isbn:") &&
+      state.identity !== identity
+    ) {
+      const invalidated = invalidateFieldIdentity(
+        state,
+        metadataFormValue[field](),
+        field === "page_count" ? null : "",
+      );
+      nextForm[metadataFormKeys[field]] =
+        invalidated.value ?? (field === "page_count" ? null : "");
+      nextStates[field] = invalidated.state;
+      removedExternalMetadata = true;
+    }
+  }
+  if (removedExternalMetadata) {
+    nextForm.source = "";
+    nextForm.source_id = "";
+  }
+  applyingExternalFields = true;
+  form.value = nextForm as typeof form.value;
+  applyingExternalFields = false;
+  fieldStates.value = nextStates;
+}
+function announceMetadataReview(message: string) {
+  metadataReviewStatus.value = message;
+  void nextTick(() => metadataReviewStatusEl.value?.focus());
+}
+function acceptFieldSuggestion(field: MetadataField, announce = true): boolean {
+  if (!fieldStates.value[field].suggestion) return false;
+  const accepted = acceptSuggestion(
+    fieldStates.value[field],
+    metadataFormValue[field](),
+  );
+  fieldStates.value[field] = accepted.state;
+  setMetadataFieldValue(field, accepted.value);
+  if (announce)
+    announceMetadataReview(
+      `Sugestão para ${metadataFieldLabels[field]} aplicada.`,
+    );
+  return true;
+}
+function rejectFieldSuggestion(field: MetadataField) {
+  if (!fieldStates.value[field].suggestion) return;
+  fieldStates.value[field] = rejectSuggestion(fieldStates.value[field]);
+  announceMetadataReview(
+    `Sugestão para ${metadataFieldLabels[field]} mantida.`,
+  );
+}
+function undoFieldSuggestion(field: MetadataField) {
+  if (!fieldStates.value[field].previous) return;
+  const restored = restorePrevious(fieldStates.value[field]);
+  fieldStates.value[field] = restored.state;
+  if (restored.value !== undefined)
+    setMetadataFieldValue(field, restored.value);
+  announceMetadataReview(
+    `Sugestão para ${metadataFieldLabels[field]} desfeita.`,
+  );
+}
+function acceptAllFieldSuggestions() {
+  const count = pendingSuggestionFields.value.filter((field) =>
+    acceptFieldSuggestion(field, false),
+  ).length;
+  if (count) announceMetadataReview(`${count} sugestões aplicadas.`);
+}
+function isValidCoverPreview(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      !!url.hostname &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+const coverPreviewUrl = computed(() => {
+  const suggested = fieldStates.value.cover_url.suggestion?.value;
+  if (typeof suggested === "string" && isValidCoverPreview(suggested))
+    return suggested;
+  return isValidCoverPreview(form.value.cover_url) ? form.value.cover_url : "";
+});
+const coverPreviewIsSuggested = computed(() => {
+  const state = fieldStates.value.cover_url;
+  return (
+    coverPreviewUrl.value === state.suggestion?.value ||
+    (state.origin === "external" &&
+      !!state.previous &&
+      coverPreviewUrl.value === form.value.cover_url)
+  );
+});
+function applyCandidateForReview(candidate: SearchCandidate) {
+  const candidateCover = isValidCoverPreview(candidate.cover_url)
+    ? candidate.cover_url
+    : "";
+  const candidateValues: Partial<Record<MetadataField, MetadataValue>> = {
+    title: candidate.title,
+    subtitle: candidate.subtitle,
+    authors: normalizeAuthors(candidate.authors || []).join("; "),
+    publisher: candidate.publisher,
+    year: candidate.year,
+    language: candidate.language,
+    edition: candidate.edition,
+    page_count: candidate.page_count,
+    description: candidate.description,
+    subjects: (candidate.subjects || []).join("\n"),
+    cover_url: candidateCover,
+  };
+  const identity =
+    metadataReviewIdentity.value || searchIdentity(candidate.isbn);
+  const reviewed = reviewCandidateFields(
+    currentMetadataValues(),
+    fieldStates.value,
+    candidateValues,
+    candidate.provenance as Partial<Record<MetadataField, FieldProvenance>>,
+    identity,
+  );
+  const nextForm = { ...form.value } as Record<string, unknown>;
+  for (const field of metadataFields) {
+    const value = reviewed.values[field];
+    if (value !== undefined) nextForm[metadataFormKeys[field]] = value;
+  }
+  applyingExternalFields = true;
+  form.value = nextForm as typeof form.value;
+  applyingExternalFields = false;
+  fieldStates.value = reviewed.states;
+  candidates.value = [];
+  metadataReviewMode.value = false;
+  metadataReviewStatus.value =
+    "Campos vazios preenchidos. Revise as sugestões antes de salvar.";
+  void nextTick(() => metadataReviewStatusEl.value?.focus());
+}
+function bibliographicPayload() {
+  const { subjectsText, ...bookData } = form.value;
+  return {
+    ...bookData,
+    subjects: subjectsText
+      .split(/\r?\n/)
+      .map((subject) => subject.trim())
+      .filter(Boolean),
+    authors: normalizeAuthors(form.value.authors),
+    provenance: provenanceForPayload(fieldStates.value),
+  };
+}
+function registrationBody(existingBookId: number | null): RegistrationIn {
+  const payload = bibliographicPayload();
+  const book: RegistrationIn["book"] = {
+    title: payload.title,
+    subtitle: payload.subtitle,
+    description: payload.description,
+    subjects: payload.subjects,
+    authors: payload.authors,
+    isbn: payload.isbn,
+    publisher: payload.publisher,
+    edition: payload.edition,
+    year: payload.year,
+    language: payload.language,
+    page_count: payload.page_count,
+    cover_url: payload.cover_url,
+    source: payload.source,
+    source_id: payload.source_id,
+    tag_ids: payload.tag_ids,
+    provenance: payload.provenance,
+  };
+  return {
+    target: registrationTarget.value,
+    key: operationKey.value,
+    book,
+    existing_book_id: existingBookId,
+    location_id:
+      registrationTarget.value === "collection" ? copyLocation.value : null,
+    acquired_on:
+      registrationTarget.value === "collection" ? acquired.value || null : null,
+  };
+}
+function registrationErrorNeedsCatalogCheck(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /Esta operação já foi concluída com outros dados|Este cadastro foi excluído ou movido|recibo/i.test(
+    message,
+  );
+}
+function isDefinitiveRegistrationRejection(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 422 &&
+    !registrationErrorNeedsCatalogCheck(error)
+  );
+}
+function openPendingRegistration() {
+  const envelope = pendingRegistration.value;
+  if (!envelope) return;
+  try {
+    const registration = JSON.parse(envelope.body) as RegistrationIn;
+    const {
+      authors,
+      subjects = [],
+      provenance,
+      ...bookData
+    } = registration.book;
+    form.value = {
+      ...blank(),
+      ...bookData,
+      authors: authors.join("; "),
+      subjectsText: subjects.join("\n"),
+      tag_ids: [...(registration.book.tag_ids || [])],
+    };
+    const identity = normalizeIsbn(registration.book.isbn);
+    fieldStates.value = createFieldStates();
+    for (const field of metadataFields) {
+      const source = provenance?.[field];
+      if (source)
+        fieldStates.value[field] = {
+          origin: "external",
+          provenance: source,
+          ...(identity ? { identity: `isbn:${identity}` } : {}),
+        };
+    }
+    registrationTarget.value = registration.target;
+    copyLocation.value = registration.location_id ?? null;
+    acquired.value = registration.acquired_on ?? "";
+    operationKey.value = registration.key;
+    entryMethod.value = "manual";
+    candidates.value = [];
+    error.value = "";
+    formOpen.value = true;
+  } catch {
+    registrationOutboxStatus.value = "corrupt";
+    error.value = registrationOutboxMessage.value;
+    formOpen.value = true;
+  }
+}
+function discardRegistrationAfterCatalogCheck() {
+  if (
+    !["reconcile", "corrupt", "cleanup"].includes(
+      registrationOutboxStatus.value,
+    )
+  )
+    return;
+  const context = registrationContext.value;
+  if (!context) return;
+  if (
+    !window.confirm(
+      "Confira o catálogo da biblioteca ativa antes de descartar. Se o cadastro já foi concluído, iniciar outro pode criar um exemplar duplicado. Você conferiu?",
+    )
+  )
+    return;
+  if (!clearRegistrationOutbox(registrationStorage(), context)) {
+    registrationOutboxStatus.value = "unavailable";
+    error.value = registrationOutboxMessage.value;
+    return;
+  }
+  pendingRegistration.value = null;
+  registrationOutboxStatus.value = "ready";
+  operationKey.value = crypto.randomUUID();
+  error.value = "";
+}
+function retryRegistrationOutboxRead() {
+  refreshRegistrationOutbox();
+  if (registrationOutboxStatus.value === "unavailable")
+    error.value = registrationOutboxMessage.value;
+}
+function registrationAttemptActive(
+  context: RegistrationContext,
+  generation: number,
+) {
+  const activeContext = registrationContext.value;
+  return (
+    !disposed &&
+    formOpen.value &&
+    generation === registrationGeneration &&
+    activeContext?.userId === context.userId &&
+    activeContext.libraryId === context.libraryId
+  );
+}
 async function run(fn: () => Promise<void>) {
   error.value = "";
   busy.value = true;
@@ -342,8 +944,10 @@ function catalogState() {
 }
 const catalogUrl = computed(
   () =>
-    router.resolve({ path: libraryBooksPath.value, query: catalogQuery(catalogState()) })
-      .fullPath,
+    router.resolve({
+      path: libraryBooksPath.value,
+      query: catalogQuery(catalogState()),
+    }).fullPath,
 );
 function bookLink(book: Book) {
   return {
@@ -438,90 +1042,245 @@ async function refresh() {
   await load();
 }
 function newBook() {
-  ++selectionVersion;
+  cancelSearch();
   enriching.value = false;
-  pendingRegistration.value = null;
+  if (pendingRegistration.value) {
+    openPendingRegistration();
+    return;
+  }
   operationKey.value = crypto.randomUUID();
   registrationTarget.value = scope.value;
+  fieldStates.value = createFieldStates();
   form.value = blank();
   candidates.value = [];
+  metadataReviewMode.value = false;
+  metadataReviewIdentity.value = "";
+  metadataReviewStatus.value = "";
+  error.value =
+    registrationOutboxStatus.value === "ready"
+      ? ""
+      : registrationOutboxMessage.value;
   formOpen.value = true;
 }
-async function find() {
+async function searchMetadata() {
+  if (registrationLookupBlocked.value) return;
+  reconcileRegistrationIdentity();
+  const isbn = normalizeIsbn(form.value.isbn);
+  if (!isbn) return;
+  const identity = `isbn:${isbn}`;
+  metadataReviewMode.value = true;
+  metadataReviewIdentity.value = identity;
+  metadataReviewStatus.value = "Buscando metadados para este ISBN…";
+  candidates.value = [];
+  error.value = "";
+  const result = await find(identity);
+  if (result === "cancelled") {
+    if (metadataReviewIdentity.value === identity && metadataReviewMode.value)
+      metadataReviewStatus.value =
+        "Busca cancelada. Seus dados manuais foram mantidos.";
+    return;
+  }
+  if (result === "coalesced") return;
+  if (metadataReviewIdentity.value !== identity || !metadataReviewMode.value)
+    return;
+  metadataReviewStatus.value = error.value
+    ? "A busca falhou. Seus dados manuais foram mantidos."
+    : candidates.value.length
+      ? `${candidates.value.length} resultado(s). Selecione um para revisar os campos.`
+      : "Nenhum resultado. Seus dados manuais foram mantidos.";
+}
+async function findExternal() {
+  if (registrationLookupBlocked.value) return;
+  reconcileRegistrationIdentity();
+  metadataReviewMode.value = false;
+  metadataReviewIdentity.value = "";
+  metadataReviewStatus.value = "";
+  await find();
+}
+async function find(
+  queryValue = external.value,
+): Promise<"completed" | "cancelled" | "coalesced"> {
+  if (registrationLookupBlocked.value) return "cancelled";
+  const query = trimIsbnWhitespace(queryValue);
+  const rawIsbn = query.toLowerCase().startsWith("isbn:")
+    ? trimIsbnWhitespace(query.slice(5))
+    : query;
+  const needsEnrichment = normalizeIsbn(rawIsbn) === null;
+  const identity = searchIdentity(queryValue);
+  if (activeSearchController && activeSearchKey === identity)
+    return "coalesced";
+  cancelSearch();
+  const generation = searchGeneration;
+  const controller = new AbortController();
+  activeSearchController = controller;
+  activeSearchKey = identity;
   searching.value = true;
   error.value = "";
+  let result: "completed" | "cancelled" = "cancelled";
   try {
-    candidates.value = await api<Partial<Book>[]>(
-      "/search?q=" + encodeURIComponent(external.value),
+    const results = await api<SearchCandidate[]>(
+      "/search?q=" + encodeURIComponent(queryValue),
+      { signal: controller.signal },
     );
+    if (generation !== searchGeneration || !formOpen.value) return "cancelled";
+    candidates.value = results;
+    candidatesNeedEnrichment.value = needsEnrichment;
     if (!candidates.value.length)
       message.value = "Nenhum resultado. Você pode cadastrar manualmente.";
+    result = "completed";
   } catch (e) {
+    if (generation !== searchGeneration || controller.signal.aborted)
+      return "cancelled";
     error.value = (e as Error).message;
+    result = "completed";
   } finally {
-    searching.value = false;
+    if (generation === searchGeneration) {
+      activeSearchController = undefined;
+      activeSearchKey = "";
+      searching.value = false;
+    }
   }
+  return result;
 }
-async function useCandidate(candidate: Partial<Book>) {
-  form.value = {
+async function useCandidate(candidate: SearchCandidate) {
+  if (registrationLookupBlocked.value) return;
+  if (metadataReviewMode.value) {
+    cancelSearch();
+    applyCandidateForReview(candidate);
+    return;
+  }
+  const needsEnrichment = candidatesNeedEnrichment.value;
+  cancelSearch();
+  const candidateData = { ...candidate };
+  delete candidateData.provenance;
+  const candidateAuthors = normalizeAuthors(candidateData.authors || []);
+  const candidateSubjects = candidateData.subjects || [];
+  delete candidateData.authors;
+  delete candidateData.subjects;
+  const candidateIdentity = searchIdentity(candidate.isbn || external.value);
+  const nextForm = {
     ...blank(),
-    ...candidate,
-    authors: (candidate.authors || []).join("; "),
+    ...candidateData,
+    authors: candidateAuthors.join("; "),
+    subjectsText: candidateSubjects.join("\n"),
     source: candidate.source || "",
     source_id: candidate.source_id || "",
-    tag_ids: [],
+    tag_ids: [...form.value.tag_ids],
   };
+  applyingExternalFields = true;
+  form.value = {
+    ...nextForm,
+  };
+  applyingExternalFields = false;
+  fieldStates.value = fieldStatesFromExternalValues(
+    candidate.provenance,
+    candidateIdentity,
+    currentMetadataValues(),
+  );
   candidates.value = [];
+  if (!needsEnrichment) return;
   const key = operationKey.value;
   const snapshot = JSON.stringify(form.value);
-  const version = ++selectionVersion;
+  const fieldStateSnapshot = JSON.stringify(fieldStates.value);
+  const generation = searchGeneration;
+  const controller = new AbortController();
+  activeSearchController = controller;
+  activeSearchKey = "";
   enriching.value = true;
   try {
-    const enriched = await post<Partial<Book>>("/search/enrich", {
-      ...form.value,
-      authors: (candidate.authors || []).filter(Boolean),
+    const enriched = await api<SearchCandidate>("/search/enrich", {
+      method: "POST",
+      body: JSON.stringify(bibliographicPayload()),
+      signal: controller.signal,
     });
     if (
+      generation === searchGeneration &&
+      !controller.signal.aborted &&
       formOpen.value &&
       key === operationKey.value &&
-      version === selectionVersion &&
-      JSON.stringify(form.value) === snapshot
+      JSON.stringify(form.value) === snapshot &&
+      JSON.stringify(fieldStates.value) === fieldStateSnapshot
     ) {
-      form.value = {
+      activeSearchController = undefined;
+      activeSearchKey = "";
+      const enrichedData = { ...enriched };
+      delete enrichedData.provenance;
+      const enrichedSubjects = enrichedData.subjects?.length
+        ? enrichedData.subjects
+        : candidateSubjects;
+      const enrichedAuthors = normalizeAuthors(
+        enrichedData.authors?.length
+          ? enrichedData.authors
+          : candidate.authors || [],
+      );
+      delete enrichedData.subjects;
+      delete enrichedData.authors;
+      const nextForm = {
         ...form.value,
-        ...enriched,
-        authors: (enriched.authors || candidate.authors || []).join("; "),
-        provenance: enriched.provenance || form.value.provenance,
+        ...enrichedData,
+        authors: enrichedAuthors.join("; "),
+        subjectsText: enrichedSubjects.join("\n"),
       };
+      const enrichedIsbn = normalizeIsbn(nextForm.isbn);
+      const enrichedIdentity = enrichedIsbn
+        ? `isbn:${enrichedIsbn}`
+        : candidateIdentity;
+      applyingExternalFields = true;
+      form.value = {
+        ...nextForm,
+      };
+      applyingExternalFields = false;
+      fieldStates.value = fieldStatesFromExternalValues(
+        enriched.provenance,
+        enrichedIdentity,
+        currentMetadataValues(),
+      );
     }
   } catch {
     if (
-      version === selectionVersion &&
+      generation === searchGeneration &&
+      !controller.signal.aborted &&
       formOpen.value &&
       key === operationKey.value
     )
       message.value =
         "Não foi possível complementar os dados. Confira o cadastro antes de salvar.";
   } finally {
-    if (version === selectionVersion) enriching.value = false;
+    if (generation === searchGeneration) {
+      activeSearchController = undefined;
+      activeSearchKey = "";
+      enriching.value = false;
+    }
   }
 }
 async function save() {
-  if (enriching.value) return;
+  if (enriching.value || busy.value) return;
+  const generation = registrationGeneration;
   await run(async () => {
-    const { subjectsText, ...bookData } = form.value;
-    const payload = {
-      ...bookData,
-      subjects: subjectsText
-        .split(/\r?\n/)
-        .map((subject) => subject.trim())
-        .filter(Boolean),
-      authors: form.value.authors
-        .split(";")
-        .map((a) => a.trim())
-        .filter(Boolean),
-    };
-    if (!pendingRegistration.value) {
+    let context = registrationContext.value;
+    if (!context) {
+      registrationOutboxStatus.value = "no-context";
+      throw new Error(registrationOutboxMessage.value);
+    }
+    if (registrationOutboxStatus.value === "unavailable") {
+      refreshRegistrationOutbox();
+      context = registrationContext.value;
+      if (!context) {
+        registrationOutboxStatus.value = "no-context";
+        throw new Error(registrationOutboxMessage.value);
+      }
+    }
+
+    let envelope = pendingRegistration.value;
+    const replayedPendingOperation = envelope !== null;
+    if (
+      registrationOutboxStatus.value !== "ready" &&
+      registrationOutboxStatus.value !== "pending"
+    )
+      throw new Error(registrationOutboxMessage.value);
+
+    if (!envelope) {
+      reconcileRegistrationIdentity();
       let existing: Book | undefined;
       if (form.value.isbn) {
         const data = await api<{ items: Book[] }>(
@@ -532,6 +1291,7 @@ async function save() {
           (b) => b.isbn === canonicalIsbn(form.value.isbn),
         );
       }
+      if (!registrationAttemptActive(context, generation)) return;
       if (
         existing &&
         !confirm(
@@ -543,33 +1303,130 @@ async function save() {
         )
       )
         return;
-      pendingRegistration.value = {
-        key: operationKey.value,
-        target: registrationTarget.value,
-        book: payload,
-        existing_book_id: existing?.id || null,
-        location_id:
-          registrationTarget.value === "collection" ? copyLocation.value : null,
-        acquired_on:
-          registrationTarget.value === "collection"
-            ? acquired.value || null
-            : null,
-      };
+      const registration = registrationBody(existing?.id || null);
+      envelope = createRegistrationEnvelope(context, registration);
+      if (!envelope)
+        throw new Error("Não foi possível validar o cadastro antes de salvar.");
+      const stored = writeRegistrationOutbox(
+        registrationStorage(),
+        context,
+        envelope,
+      );
+      if (stored !== "stored") {
+        registrationOutboxStatus.value =
+          stored === "invalid" ? "corrupt" : "unavailable";
+        throw new Error(
+          "Não foi possível preparar o salvamento com segurança.",
+        );
+      }
+      pendingRegistration.value = envelope;
+      registrationOutboxStatus.value = "pending";
+    } else if (registrationOutboxStatus.value !== "pending") {
+      throw new Error(registrationOutboxMessage.value);
+    }
+
+    if (!registrationAttemptActive(context, generation)) return;
+    const marked = prepareRegistrationAttempt(
+      registrationStorage(),
+      context,
+      envelope,
+    );
+    if (marked !== "stored") {
+      registrationOutboxStatus.value =
+        marked === "invalid" ? "corrupt" : "unavailable";
+      throw new Error(
+        "Não foi possível proteger o cadastro antes do envio. Tente novamente.",
+      );
     }
     try {
-      await post("/registrations", pendingRegistration.value);
+      const registration = JSON.parse(envelope.body) as RegistrationIn;
+      const receipt = await api<unknown>("/registrations", {
+        method: "POST",
+        body: envelope.body,
+      });
+      if (
+        !isValidRegistrationReceipt(
+          receipt,
+          registration.target,
+          registration.existing_book_id,
+        )
+      )
+        throw new Error(
+          "A resposta do recibo não pôde ser validada. Confira o catálogo antes de continuar.",
+        );
     } catch (e) {
-      if (e instanceof ApiError && e.status && e.status < 500)
-        pendingRegistration.value = null;
+      const stillSameContext =
+        registrationContext.value?.userId === context.userId &&
+        registrationContext.value?.libraryId === context.libraryId;
+      if (registrationErrorNeedsCatalogCheck(e)) {
+        markRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope,
+        );
+        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
+      } else if (
+        replayedPendingOperation &&
+        isDefinitiveRegistrationRejection(e)
+      ) {
+        markRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope,
+        );
+        if (stillSameContext) registrationOutboxStatus.value = "reconcile";
+      } else if (isDefinitiveRegistrationRejection(e)) {
+        const removed = clearRegistrationOutbox(
+          registrationStorage(),
+          context,
+          envelope.key,
+        );
+        if (stillSameContext) {
+          if (removed) {
+            pendingRegistration.value = null;
+            registrationOutboxStatus.value = "ready";
+            operationKey.value = crypto.randomUUID();
+          } else registrationOutboxStatus.value = "cleanup";
+        }
+      } else {
+        const retryAllowed = clearRegistrationReconciliation(
+          registrationStorage(),
+          context,
+          envelope.key,
+        );
+        if (stillSameContext)
+          registrationOutboxStatus.value = retryAllowed
+            ? "pending"
+            : "reconcile";
+      }
       throw e;
     }
-    pendingRegistration.value = null;
-    operationKey.value = crypto.randomUUID();
+
+    const removed = clearRegistrationOutbox(
+      registrationStorage(),
+      context,
+      envelope.key,
+    );
+    const stillActive = registrationAttemptActive(context, generation);
+    if (stillActive) {
+      if (removed) {
+        pendingRegistration.value = null;
+        registrationOutboxStatus.value = "ready";
+        operationKey.value = crypto.randomUUID();
+      } else registrationOutboxStatus.value = "cleanup";
+    }
+    if (!stillActive) return;
     message.value =
       registrationTarget.value === "wishlist"
         ? "Livro adicionado aos desejados."
         : "Exemplar cadastrado.";
+    if (!removed) {
+      error.value = registrationOutboxMessage.value;
+      await load();
+      return;
+    }
     if (camera.value) {
+      fieldStates.value = createFieldStates();
       form.value = blank();
       scanLocked = false;
     } else formOpen.value = false;
@@ -641,7 +1498,7 @@ async function startCamera() {
             if (!isbn) return;
             scanLocked = true;
             external.value = "isbn:" + isbn;
-            void find();
+            void findExternal();
           }
         },
       );
@@ -709,10 +1566,51 @@ onUnmounted(() => {
   disposed = true;
   clearTimeout(searchTimer);
   ++loadVersion;
+  cancelSearch();
   stopCamera();
 });
 </script>
 <template>
+  <div
+    v-if="registrationOutboxStatus === 'pending'"
+    class="notice registration-recovery"
+    role="status"
+    aria-live="polite"
+  >
+    <span>{{ registrationOutboxMessage }}</span>
+    <Button
+      label="Retomar cadastro"
+      type="button"
+      text
+      @click="openPendingRegistration"
+    />
+  </div>
+  <div
+    v-else-if="
+      registrationOutboxStatus !== 'ready' &&
+      registrationOutboxStatus !== 'no-context'
+    "
+    class="notice registration-recovery"
+    role="alert"
+  >
+    <span>{{ registrationOutboxMessage }}</span>
+    <Button
+      v-if="
+        ['reconcile', 'corrupt', 'cleanup'].includes(registrationOutboxStatus)
+      "
+      label="Conferi o catálogo; descartar pendência"
+      type="button"
+      text
+      @click="discardRegistrationAfterCatalogCheck"
+    />
+    <Button
+      v-if="registrationOutboxStatus === 'unavailable'"
+      label="Tentar verificar novamente"
+      type="button"
+      text
+      @click="retryRegistrationOutboxRead"
+    />
+  </div>
   <CatalogToolbar
     v-model:order="order"
     v-model:query="q"
@@ -954,9 +1852,35 @@ onUnmounted(() => {
     v-model:visible="formOpen"
     modal
     header="Cadastrar livro"
-    :style="{ width: '650px' }"
+    :style="{ width: '650px', maxWidth: 'calc(100vw - 24px)' }"
     @hide="stopCamera"
     ><p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p
+      v-if="metadataReviewStatus"
+      ref="metadataReviewStatusEl"
+      role="status"
+      aria-live="polite"
+      tabindex="-1"
+      class="muted"
+    >
+      {{ metadataReviewStatus }}
+    </p>
+    <div v-if="pendingSuggestionFields.length" class="metadata-review-summary">
+      <span role="status" aria-live="polite">
+        {{ pendingSuggestionFields.length }}
+        {{
+          pendingSuggestionFields.length === 1
+            ? "sugestão pendente."
+            : "sugestões pendentes."
+        }}
+      </span>
+      <Button
+        label="Aceitar todas as sugestões"
+        type="button"
+        text
+        @click="acceptAllFieldSuggestions"
+      />
+    </div>
     <template v-if="camera">
       <p class="muted">
         Aponte para o código de barras ISBN do livro. A busca começa
@@ -966,128 +1890,224 @@ onUnmounted(() => {
       <Button label="Ler outro código" text @click="scanLocked = false" />
     </template>
     <template v-if="entryMethod !== 'manual'">
-      <form class="toolbar" @submit.prevent="find">
+      <form class="toolbar" @submit.prevent="findExternal">
         <InputText
           v-model="external"
           placeholder="Buscar por título, autor ou ISBN"
           aria-label="Buscar em APIs"
-        /><Button label="Buscar dados" type="submit" :loading="searching" />
-      </form>
-      <p v-if="candidates.some((c) => c.source === 'google')" class="muted">
-        <img
-          src="https://books.google.com/googlebooks/images/poweredby.png"
-          alt="Powered by Google"
-          style="
-            background: white;
-            padding: 3px;
-            border-radius: 3px;
-            width: 88px;
-          "
+          :disabled="registrationLookupBlocked"
+        /><Button
+          label="Buscar dados"
+          type="submit"
+          :loading="searching && !metadataReviewMode"
+          :disabled="searching || registrationLookupBlocked"
         />
-        Google Books search results
-      </p>
-      <div v-if="candidates.length" class="panel">
-        <div v-for="(candidate, i) in candidates" :key="i">
-          <button
-            class="loan-row"
-            style="
-              width: 100%;
-              background: none;
-              color: inherit;
-              text-align: left;
-              border: 0;
-            "
-            @click="useCandidate(candidate)"
-          >
-            <span
-              ><b>{{ candidate.title }}</b
-              ><br />{{ candidate.authors?.join(", ") }} ·
-              {{ candidate.isbn || "Sem ISBN — confira os dados manualmente" }}
-              <small class="muted" style="display: block">
-                {{
-                  [
-                    candidate.publisher,
-                    candidate.year,
-                    candidate.language,
-                    candidate.edition,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                }}
-              </small></span
-            ><i class="pi pi-plus" />
-          </button>
-          <a
-            v-if="candidate.source === 'google'"
-            :href="
-              'https://books.google.com/books?id=' +
-              encodeURIComponent(candidate.source_id || '')
-            "
-            target="_blank"
-            rel="noopener noreferrer"
-            class="muted"
-            >Ver no Google Books ↗</a
-          >
-        </div>
-      </div>
+      </form>
     </template>
-    <p v-if="pendingRegistration" class="notice">
-      Uma tentativa está aguardando confirmação. Salvar novamente repete a mesma
-      operação com segurança.
+    <p v-if="candidates.some((c) => c.source === 'google')" class="muted">
+      <img
+        src="https://books.google.com/googlebooks/images/poweredby.png"
+        alt="Powered by Google"
+        style="background: white; padding: 3px; border-radius: 3px; width: 88px"
+      />
+      Google Books search results
+    </p>
+    <div
+      v-if="candidates.length"
+      class="panel"
+      role="list"
+      aria-label="Resultados da busca"
+    >
+      <div v-for="(candidate, i) in candidates" :key="i" role="listitem">
+        <button
+          type="button"
+          :disabled="registrationLookupBlocked"
+          class="loan-row"
+          style="
+            width: 100%;
+            background: none;
+            color: inherit;
+            text-align: left;
+            border: 0;
+          "
+          @click="useCandidate(candidate)"
+        >
+          <span
+            ><b>{{ candidate.title }}</b
+            ><br />{{ candidate.authors?.join(", ") }} ·
+            {{ candidate.isbn || "Sem ISBN — confira os dados manualmente" }}
+            <small class="muted" style="display: block">
+              {{
+                [
+                  candidate.publisher,
+                  candidate.year,
+                  candidate.language,
+                  candidate.edition,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              }}
+            </small></span
+          ><i class="pi pi-plus" />
+        </button>
+        <a
+          v-if="candidate.source === 'google'"
+          :href="
+            'https://books.google.com/books?id=' +
+            encodeURIComponent(candidate.source_id || '')
+          "
+          target="_blank"
+          rel="noopener noreferrer"
+          class="muted"
+          >Ver no Google Books ↗</a
+        >
+      </div>
+    </div>
+    <p v-if="pendingRegistration" class="notice" role="status">
+      Esta tentativa está bloqueada para edição. “Tentar novamente” repete o
+      mesmo corpo e a mesma chave.
     </p>
     <form class="fields" @submit.prevent="save">
+      <fieldset :disabled="registrationFieldsLocked" style="display: contents">
       <label
         >Salvar em<select
           v-model="registrationTarget"
           aria-label="Destino do cadastro"
-          :disabled="!!pendingRegistration"
         >
           <option value="collection">Acervo — já possuo</option>
           <option value="wishlist">Desejados — quero adquirir</option>
         </select></label
       >
-      <figure v-if="form.cover_url" class="edit-cover">
+      <figure v-if="coverPreviewUrl" class="edit-cover">
         <img
-          :src="form.cover_url"
-          alt="Capa atual"
+          :src="coverPreviewUrl"
+          :alt="
+            coverPreviewIsSuggested ? 'Prévia da capa sugerida' : 'Capa atual'
+          "
           referrerpolicy="no-referrer"
         />
-        <figcaption class="muted">Capa atual</figcaption>
+        <figcaption class="muted">
+          {{
+            coverPreviewIsSuggested ? "Prévia da capa sugerida" : "Capa atual"
+          }}
+        </figcaption>
       </figure>
       <p v-if="enriching" role="status" class="muted">
         Complementando dados e procurando capa…
       </p>
       <BookCredits :item="form" />
-      <label>Título *<InputText v-model="form.title" required /></label
-      ><label
+      <label>Título *<InputText v-model="form.title" required /></label>
+      <MetadataFieldReview
+        field-label="Título"
+        :suggestion="fieldStates.title.suggestion"
+        :can-undo="!!fieldStates.title.previous"
+        :applied-source="fieldStates.title.provenance?.source"
+        @accept="acceptFieldSuggestion('title')"
+        @reject="rejectFieldSuggestion('title')"
+        @undo="undoFieldSuggestion('title')"
+      />
+      <label
         >Autores * (separe por ponto e vírgula)<InputText
           v-model="form.authors"
           required
       /></label>
+      <MetadataFieldReview
+        field-label="Autores"
+        :suggestion="fieldStates.authors.suggestion"
+        :can-undo="!!fieldStates.authors.previous"
+        :applied-source="fieldStates.authors.provenance?.source"
+        @accept="acceptFieldSuggestion('authors')"
+        @reject="rejectFieldSuggestion('authors')"
+        @undo="undoFieldSuggestion('authors')"
+      />
       <label
         >Subtítulo<InputText
           v-model="form.subtitle"
           maxlength="500"
           autocomplete="off"
       /></label>
+      <MetadataFieldReview
+        field-label="Subtítulo"
+        :suggestion="fieldStates.subtitle.suggestion"
+        :can-undo="!!fieldStates.subtitle.previous"
+        :applied-source="fieldStates.subtitle.provenance?.source"
+        @accept="acceptFieldSuggestion('subtitle')"
+        @reject="rejectFieldSuggestion('subtitle')"
+        @undo="undoFieldSuggestion('subtitle')"
+      />
       <label
         >Sinopse<textarea
           v-model="form.description"
           maxlength="20000"
           rows="7"
-      /></label>
+        />
+      </label>
+      <MetadataFieldReview
+        field-label="Sinopse"
+        :suggestion="fieldStates.description.suggestion"
+        :can-undo="!!fieldStates.description.previous"
+        :applied-source="fieldStates.description.provenance?.source"
+        @accept="acceptFieldSuggestion('description')"
+        @reject="rejectFieldSuggestion('description')"
+        @undo="undoFieldSuggestion('description')"
+      />
       <label
         >Categorias / Assuntos<textarea
           v-model="form.subjectsText"
           maxlength="10049"
           rows="4"
-      /><small class="muted"
-          >Um assunto por linha, até 50 assuntos com 200 caracteres cada.</small
-      ></label>
+        /><small class="muted"
+            >Um assunto por linha, até 50 assuntos com 200 caracteres
+            cada.</small
+        ></label
+      >
+      <MetadataFieldReview
+        field-label="Categorias / Assuntos"
+        :suggestion="fieldStates.subjects.suggestion"
+        :can-undo="!!fieldStates.subjects.previous"
+        :applied-source="fieldStates.subjects.provenance?.source"
+        @accept="acceptFieldSuggestion('subjects')"
+        @reject="rejectFieldSuggestion('subjects')"
+        @undo="undoFieldSuggestion('subjects')"
+      />
       <div class="row">
-        <label>ISBN<InputText v-model="form.isbn" /></label
-        ><label>Editora<InputText v-model="form.publisher" /></label>
+        <div class="metadata-isbn-field">
+          <label for="registration-isbn">ISBN</label>
+          <span class="metadata-isbn-controls">
+            <InputText
+              id="registration-isbn"
+              v-model="form.isbn"
+              aria-describedby="isbn-lookup-hint"
+                :disabled="registrationFieldsLocked"
+                @blur="reconcileRegistrationIdentity"
+            />
+            <Button
+              label="Buscar metadados"
+              type="button"
+              :loading="searching && metadataReviewMode"
+                :disabled="
+                  !normalizeIsbn(form.isbn) ||
+                  searching ||
+                  registrationLookupBlocked
+                "
+              @click="searchMetadata"
+            />
+          </span>
+          <small id="isbn-lookup-hint" class="muted">
+            Informe um ISBN válido para buscar metadados manualmente.
+          </small>
+        </div>
+        <label>Editora<InputText v-model="form.publisher" /></label>
       </div>
+      <MetadataFieldReview
+        field-label="Editora"
+        :suggestion="fieldStates.publisher.suggestion"
+        :can-undo="!!fieldStates.publisher.previous"
+        :applied-source="fieldStates.publisher.provenance?.source"
+        @accept="acceptFieldSuggestion('publisher')"
+        @reject="rejectFieldSuggestion('publisher')"
+        @undo="undoFieldSuggestion('publisher')"
+      />
       <div class="row">
         <label>Edição<InputText v-model="form.edition" /></label
         ><label>Ano<InputText v-model="form.year" /></label>
@@ -1101,12 +2121,57 @@ onUnmounted(() => {
             :max-fraction-digits="0"
         /></label>
       </div>
+      <MetadataFieldReview
+        field-label="Edição"
+        :suggestion="fieldStates.edition.suggestion"
+        :can-undo="!!fieldStates.edition.previous"
+        :applied-source="fieldStates.edition.provenance?.source"
+        @accept="acceptFieldSuggestion('edition')"
+        @reject="rejectFieldSuggestion('edition')"
+        @undo="undoFieldSuggestion('edition')"
+      />
+      <MetadataFieldReview
+        field-label="Ano"
+        :suggestion="fieldStates.year.suggestion"
+        :can-undo="!!fieldStates.year.previous"
+        :applied-source="fieldStates.year.provenance?.source"
+        @accept="acceptFieldSuggestion('year')"
+        @reject="rejectFieldSuggestion('year')"
+        @undo="undoFieldSuggestion('year')"
+      />
+      <MetadataFieldReview
+        field-label="Número de páginas"
+        :suggestion="fieldStates.page_count.suggestion"
+        :can-undo="!!fieldStates.page_count.previous"
+        :applied-source="fieldStates.page_count.provenance?.source"
+        @accept="acceptFieldSuggestion('page_count')"
+        @reject="rejectFieldSuggestion('page_count')"
+        @undo="undoFieldSuggestion('page_count')"
+      />
       <div class="row">
         <label>Idioma<InputText v-model="form.language" /></label
         ><label
           >URL da capa (HTTPS)<InputText v-model="form.cover_url"
         /></label>
       </div>
+      <MetadataFieldReview
+        field-label="Idioma"
+        :suggestion="fieldStates.language.suggestion"
+        :can-undo="!!fieldStates.language.previous"
+        :applied-source="fieldStates.language.provenance?.source"
+        @accept="acceptFieldSuggestion('language')"
+        @reject="rejectFieldSuggestion('language')"
+        @undo="undoFieldSuggestion('language')"
+      />
+      <MetadataFieldReview
+        field-label="URL da capa"
+        :suggestion="fieldStates.cover_url.suggestion"
+        :can-undo="!!fieldStates.cover_url.previous"
+        :applied-source="fieldStates.cover_url.provenance?.source"
+        @accept="acceptFieldSuggestion('cover_url')"
+        @reject="rejectFieldSuggestion('cover_url')"
+        @undo="undoFieldSuggestion('cover_url')"
+      />
       <label
         >Tags<MultiSelect
           v-model="form.tag_ids"
@@ -1149,12 +2214,20 @@ onUnmounted(() => {
             >Em branco, usamos a data do cadastro.</small
           ></label
         ></template
-      ><Button
+        >
+      </fieldset>
+      <Button
         type="submit"
-        :label="camera ? 'Salvar e continuar' : 'Salvar'"
+        :label="
+          pendingRegistration
+            ? 'Tentar novamente'
+            : camera
+              ? 'Salvar e continuar'
+              : 'Salvar'
+        "
         class="primary"
         :loading="busy || enriching"
-        :disabled="enriching"
+        :disabled="enriching || busy || !registrationCanSubmit"
       /></form
   ></Dialog>
 </template>
