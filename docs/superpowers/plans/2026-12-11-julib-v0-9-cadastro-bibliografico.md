@@ -107,10 +107,20 @@
 - [x] Atualizar documentação com arquitetura, limite de sessionStorage ao ciclo da aba, retry/recibo e lista de testes executados.
 - [x] Parar para homologação local do usuário; T7/T8 não são executados nesta etapa.
 
-## T7 — Homologação local (aguarda usuário)
+## T7 — Homologação local — aprovada
 
-Subir somente serviços locais isolados, sem exposição de sessão/credenciais. Fornecer origem/portas e roteiro manual de câmera, ISBN, texto, manual, divergências, mudança de ISBN, falhas/reload/retry, logout/troca de biblioteca, cancelamento antes de salvar, teclado e móvel. Aguardar aceite explícito.
+- [x] Subir serviços locais isolados e fornecer os endereços de homologação.
+- [x] Receber aprovação explícita do usuário em 22/12/2026.
 
-## T8 — Release (não autorizada nesta etapa)
+## T8 — Preparação e integração da release — aprovada
 
-Nenhum merge, tag definitiva, release, migration ou deployment de produção sem autorização explícita posterior.
+- [x] Preparar e validar o candidato SemVer `0.9.0` nos metadados frontend/backend.
+- [x] Integrar por squash o PR #38 à `main` no commit `e9607ef5ea7febaf514a876bae90fccd4bc6171e`.
+- [x] Manter CI/Deploy pausados e `DEPLOY_ENABLED=false`; seguir publicação manual documentada.
+
+## T9 — Publicação — concluída
+
+- [x] Publicar backend e frontend Vercel e confirmar ambos `READY` no commit integrado.
+- [x] Confirmar página, readiness direta e proxy do frontend com HTTP 200; nenhuma migration ou alteração de dados de produção.
+- [x] Finalizar tag anotada e GitHub Release `v0.9.0` no mesmo commit implantado.
+- [x] Registrar deployments, verificações e diferença ambiental dos testes Node 26 no status operacional.
